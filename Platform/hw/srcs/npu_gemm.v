@@ -1,0 +1,294 @@
+`timescale 1ns / 1ps
+
+// Local A/B interface. Load X[row,k], W[slab_col,k], and Q[slab_col] by
+// valid/ready; each A-owned slot has full K. With shared_qparams use Q[0].
+// tile_group selects 16 of the 64 slab columns; a valid tile has 1..8 rows,
+// 1..16 columns and 1..2048 K elements. Results use microtile-local
+// coordinates, row-major, and retain their values until accepted.
+module npu_gemm (
+    input  wire clk, rst_n,
+
+    input  wire x_valid, x_slot,
+    input  wire [2:0] x_row,
+    input  wire [10:0] x_k,
+    input  wire [7:0] x_data,
+    output wire x_ready,
+
+    input  wire w_valid, w_slot,
+    input  wire [5:0] w_col,
+    input  wire [10:0] w_k,
+    input  wire [7:0] w_data,
+    output wire w_ready,
+
+    input  wire q_valid, q_slot,
+    input  wire [5:0] q_col,
+    input  wire signed [31:0] q_bias, q_mult, q_shift,
+    output wire q_ready,
+
+    input  wire tile_valid, tile_x_slot, tile_w_slot,
+    input  wire [1:0] tile_group,
+    input  wire [3:0] tile_m,
+    input  wire [4:0] tile_n,
+    input  wire [11:0] tile_k,
+    input  wire tile_shared_qparams,
+    input  wire signed [8:0] tile_x_offset, tile_w_offset,
+    input  wire signed [31:0] tile_zero_point, tile_min, tile_max,
+    output wire tile_ready,
+    output reg  tile_done,
+
+    output wire result_valid,
+    input  wire result_ready,
+    output wire [2:0] result_row,
+    output wire [3:0] result_col,
+    output wire signed [7:0] result_data,
+    output wire signed [31:0] result_acc, result_biased
+);
+    localparam integer ROWS = 8;
+    localparam integer COLS = 16;
+    // Last BRAM issue -> skew input -> ROWS-1/COLS-1 hops -> product -> sum.
+    localparam integer DRAIN = ROWS - 1 + COLS - 1 + 3;
+    localparam integer DRAIN_WIDTH = $clog2(DRAIN + 1);
+    localparam integer STAGES = 7;
+
+    localparam [1:0] IDLE = 2'd0, FEED = 2'd1, FLUSH = 2'd2, OUTPUT = 2'd3;
+    reg [1:0] state;
+
+    reg active_x_slot, active_w_slot, shared_qparams;
+    reg [1:0] active_group;
+    reg [3:0] active_m;
+    reg [4:0] active_n;
+    reg [11:0] active_k, issue_k;
+    reg signed [8:0] x_offset, w_offset;
+    reg signed [31:0] zero_point, clamp_min, clamp_max;
+    reg [DRAIN_WIDTH-1:0] drain_left;
+
+    wire accept_tile = tile_valid && tile_ready;
+    wire issue = state == FEED;
+    reg bram_valid;
+    wire [7:0] x_read [0:ROWS-1];
+    wire [7:0] w_read [0:COLS-1];
+
+    assign tile_ready = state == IDLE;
+    assign x_ready = tile_ready || x_slot != active_x_slot;
+    assign w_ready = tile_ready || w_slot != active_w_slot;
+    assign q_ready = tile_ready || q_slot != active_w_slot;
+
+    // Bank by PE row/column, put both slots in each dual-port RAM.
+    // Read and write addresses use separate ports; active slots are immutable.
+    genvar r, c;
+    generate
+    for (r = 0; r < ROWS; r = r + 1) begin : gen_x_bank
+        (* ram_style = "block" *) reg [7:0] mem [0:4095];
+        reg [7:0] read_data;
+        assign x_read[r] = read_data;
+        always @(posedge clk) begin
+            if (x_valid && x_ready && x_row == r)
+                mem[{x_slot, x_k}] <= x_data;
+            if (issue)
+                read_data <= mem[{active_x_slot, issue_k[10:0]}];
+        end
+    end
+    for (c = 0; c < COLS; c = c + 1) begin : gen_w_bank
+        (* ram_style = "block" *) reg [7:0] mem [0:16383];
+        reg [7:0] read_data;
+        assign w_read[c] = read_data;
+        always @(posedge clk) begin
+            if (w_valid && w_ready && w_col[3:0] == c)
+                mem[{w_slot, w_col[5:4], w_k}] <= w_data;
+            if (issue)
+                read_data <= mem[{active_w_slot, active_group, issue_k[10:0]}];
+        end
+    end
+    endgenerate
+
+    // Operand validity travels with each centered operand. Skew makes X[r,k]
+    // and W[c,k] arrive at PE(r,c) together, without feeding padded K bytes.
+    // Each path word is {valid, signed 9-bit operand}.
+    wire [9:0] x_path [0:ROWS-1][0:COLS];
+    wire [9:0] w_path [0:ROWS][0:COLS-1];
+    wire signed [31:0] sums [0:ROWS-1][0:COLS-1];
+
+    generate
+    for (r = 0; r < ROWS; r = r + 1) begin : gen_x_skew
+        reg [9:0] delay_line [0:r];
+        integer step;
+        always @(posedge clk) begin
+            delay_line[0] <= {bram_valid && active_m > r,
+                              $signed({x_read[r][7], x_read[r]}) + x_offset};
+            for (step = 1; step <= r; step = step + 1)
+                delay_line[step] <= delay_line[step-1];
+        end
+        assign x_path[r][0] = delay_line[r];
+    end
+    for (c = 0; c < COLS; c = c + 1) begin : gen_w_skew
+        reg [9:0] delay_line [0:c];
+        integer step;
+        always @(posedge clk) begin
+            delay_line[0] <= {bram_valid && active_n > c,
+                              $signed({w_read[c][7], w_read[c]}) + w_offset};
+            for (step = 1; step <= c; step = step + 1)
+                delay_line[step] <= delay_line[step-1];
+        end
+        assign w_path[0][c] = delay_line[c];
+    end
+    for (r = 0; r < ROWS; r = r + 1) begin : gen_pe_row
+        for (c = 0; c < COLS; c = c + 1) begin : gen_pe_col
+            reg [9:0] x_forward, w_forward;
+            reg signed [31:0] sum;
+            (* use_dsp = "yes" *) reg signed [17:0] product;
+            reg product_valid;
+            assign x_path[r][c+1] = x_forward;
+            assign w_path[r+1][c] = w_forward;
+            assign sums[r][c] = sum;
+            always @(posedge clk) begin
+                x_forward <= x_path[r][c];
+                w_forward <= w_path[r][c];
+                product <= $signed(x_path[r][c][8:0]) * $signed(w_path[r][c][8:0]);
+                product_valid <= x_path[r][c][9] && w_path[r][c][9];
+                if (accept_tile)
+                    sum <= 0;
+                else if (product_valid && (state == FEED || state == FLUSH))
+                    sum <= sum + {{14{product[17]}}, product};
+            end
+        end
+    end
+    endgenerate
+
+    reg [95:0] q_mem [0:127];
+    reg signed [31:0] bias_read, mult_read, shift_read;
+    reg [2:0] next_row;
+    reg [3:0] next_col;
+    reg issued_last;
+    reg [STAGES-1:0] y_valid, y_last;
+    reg [2:0] y_row [0:STAGES-1];
+    reg [3:0] y_col [0:STAGES-1];
+    reg signed [31:0] raw [0:STAGES-1];
+    reg signed [31:0] biased [1:STAGES-1];
+
+    wire advance = !result_valid || result_ready;
+    wire select_result = state == OUTPUT && !issued_last;
+    wire last_result = {1'b0, next_row} + 4'd1 == active_m &&
+                       {1'b0, next_col} + 5'd1 == active_n;
+    wire [5:0] q_index = shared_qparams ? 6'b0 : {active_group, next_col};
+
+    always @(posedge clk) begin
+        if (q_valid && q_ready) q_mem[{q_slot, q_col}] <= {q_bias, q_mult, q_shift};
+        if (advance && select_result)
+            {bias_read, mult_read, shift_read} <= q_mem[{active_w_slot, q_index}];
+    end
+
+    reg signed [31:0] mult_bias, mult_shift, mult_left, mult_ready;
+    reg [4:0] right_left, right_mul, right_high;
+    reg signed [63:0] product_q;
+    reg signed [31:0] high, shifted, with_offset;
+    wire signed [63:0] nudged = product_q + 64'sd1073741824;
+    wire [31:0] mask = (32'd1 << right_high) - 32'd1;
+    wire [31:0] remainder = $unsigned(high) & mask;
+    wire [31:0] threshold = (mask >> 1) + {31'b0, high[31]};
+    wire signed [31:0] rounded = (high >>> right_high) +
+                                  $signed({31'b0, remainder > threshold});
+
+    // All epilogue stages stall together so data, coordinates and final
+    // completion stay aligned through arbitrary downstream backpressure.
+    integer stage;
+    always @(posedge clk) begin
+        if (advance) begin
+            raw[0] <= sums[next_row][next_col];
+            biased[1] <= raw[0] + bias_read;
+            mult_bias <= mult_read;
+            mult_shift <= shift_read;
+            mult_ready <= mult_bias;
+            mult_left <= mult_shift > 0 ? biased[1] <<< mult_shift[4:0] : biased[1];
+            right_left <= mult_shift < 0 ? -mult_shift[4:0] : 5'b0;
+            product_q <= mult_left * mult_ready;
+            right_mul <= right_left;
+            // gemmlowp's signed nudge + division toward zero is equivalent
+            // to adding 2^30 then doing an arithmetic shift, except MIN*MIN.
+            high <= product_q == 64'sh4000000000000000 ? 32'sh7fffffff : $signed(nudged[62:31]);
+            right_high <= right_mul;
+            shifted <= rounded;
+            with_offset <= shifted + zero_point;
+            // Final clamp is combinational on the held output stage.
+            y_row[0] <= next_row;
+            y_col[0] <= next_col;
+            for (stage = 1; stage < STAGES; stage = stage + 1) begin
+                raw[stage] <= raw[stage-1];
+                y_row[stage] <= y_row[stage-1];
+                y_col[stage] <= y_col[stage-1];
+            end
+            for (stage = 2; stage < STAGES; stage = stage + 1)
+                biased[stage] <= biased[stage-1];
+        end
+    end
+
+    assign result_valid = y_valid[STAGES-1];
+    assign result_row = y_row[STAGES-1];
+    assign result_col = y_col[STAGES-1];
+    assign result_acc = raw[STAGES-1];
+    assign result_biased = biased[STAGES-1];
+    assign result_data = with_offset < clamp_min ? clamp_min[7:0] :
+                         with_offset > clamp_max ? clamp_max[7:0] : with_offset[7:0];
+
+    always @(posedge clk) begin
+        if (!rst_n) begin
+            state <= IDLE;
+            bram_valid <= 0;
+            y_valid <= 0;
+            y_last <= 0;
+            tile_done <= 0;
+        end else begin
+            bram_valid <= issue;
+            tile_done <= 0;
+            if (advance) begin
+                y_valid <= {y_valid[STAGES-2:0], select_result};
+                y_last <= {y_last[STAGES-2:0], select_result && last_result};
+            end
+            case (state)
+                IDLE: if (accept_tile) begin
+                    active_x_slot <= tile_x_slot;
+                    active_w_slot <= tile_w_slot;
+                    active_group <= tile_group;
+                    active_m <= tile_m;
+                    active_n <= tile_n;
+                    active_k <= tile_k;
+                    shared_qparams <= tile_shared_qparams;
+                    x_offset <= tile_x_offset;
+                    w_offset <= tile_w_offset;
+                    zero_point <= tile_zero_point;
+                    clamp_min <= tile_min;
+                    clamp_max <= tile_max;
+                    issue_k <= 0;
+                    state <= FEED;
+                end
+                FEED: if (issue_k + 12'd1 == active_k) begin
+                    drain_left <= DRAIN[DRAIN_WIDTH-1:0];
+                    state <= FLUSH;
+                end else begin
+                    issue_k <= issue_k + 12'd1;
+                end
+                FLUSH: if (drain_left == 1) begin
+                    next_row <= 0;
+                    next_col <= 0;
+                    issued_last <= 0;
+                    state <= OUTPUT;
+                end else begin
+                    drain_left <= drain_left - 1'b1;
+                end
+                OUTPUT: begin
+                    if (advance && select_result) begin
+                        if (last_result) issued_last <= 1;
+                        else if ({1'b0, next_col} + 5'd1 == active_n) begin
+                            next_col <= 0;
+                            next_row <= next_row + 1'b1;
+                        end else next_col <= next_col + 1'b1;
+                    end
+                    if (result_valid && result_ready && y_last[STAGES-1]) begin
+                        tile_done <= 1;
+                        state <= IDLE;
+                    end
+                end
+                default: state <= IDLE;
+            endcase
+        end
+    end
+endmodule

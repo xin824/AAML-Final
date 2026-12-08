@@ -1,24 +1,4 @@
 `timescale 1ns / 1ps
-//////////////////////////////////////////////////////////////////////////////////
-// Company: 
-// Engineer: 
-// 
-// Create Date: 2025/09/21 19:38:15
-// Design Name: 
-// Module Name: dcache_axiBus_bridge
-// Project Name: 
-// Target Devices: 
-// Tool Versions: 
-// Description: 
-// 
-// Dependencies: 
-// 
-// Revision:
-// Revision 0.01 - File Created
-// Additional Comments:
-// 
-//////////////////////////////////////////////////////////////////////////////////
-
 
 module NPU (
     input clk,
@@ -27,9 +7,9 @@ module NPU (
     // CPU Interface //
     input      [31:0] rs1_i,
     input      [31:0] rs2_i,
-    output reg [31:0] NPU_out,
+    output wire [31:0] NPU_out,
     input             NPU_start,
-    output reg        NPU_done,
+    output wire        NPU_done,
 
     input [ 3:0] funct3_i,
     input [31:0] funct7_i,
@@ -37,7 +17,7 @@ module NPU (
     // AXI4 Master Interface (M_AXI) //
     // AW Channel
     //output  [3:0] M_AXI_AWID,
-    output reg [31:0] M_AXI_AWADDR,
+    output wire [31:0] M_AXI_AWADDR,
     output [7:0] M_AXI_AWLEN,
     output [2:0] M_AXI_AWSIZE,
     output [1:0] M_AXI_AWBURST,
@@ -46,13 +26,13 @@ module NPU (
     output [2:0] M_AXI_AWPROT,
     output [3:0] M_AXI_AWQOS,
     output [15:0] M_AXI_AWUSER,
-    output reg M_AXI_AWVALID,
+    output wire M_AXI_AWVALID,
     input M_AXI_AWREADY,
     // W Channel
-    output reg [31:0] M_AXI_WDATA,
+    output wire [31:0] M_AXI_WDATA,
     output [3:0] M_AXI_WSTRB,
-    output reg M_AXI_WLAST,
-    output reg M_AXI_WVALID,
+    output wire M_AXI_WLAST,
+    output wire M_AXI_WVALID,
     input M_AXI_WREADY,
 
     // B Channel
@@ -64,7 +44,7 @@ module NPU (
 
     // AR Channel
     //output  [3:0] M_AXI_ARID,
-    output reg [31:0] M_AXI_ARADDR,
+    output wire [31:0] M_AXI_ARADDR,
     output [7:0] M_AXI_ARLEN,
     output [2:0] M_AXI_ARSIZE,
     output [1:0] M_AXI_ARBURST,
@@ -73,7 +53,7 @@ module NPU (
     output [2:0] M_AXI_ARPROT,
     output [3:0] M_AXI_ARQOS,
     output [15:0] M_AXI_ARUSER,
-    output reg M_AXI_ARVALID,
+    output wire M_AXI_ARVALID,
     input M_AXI_ARREADY,
 
     // R Channel
@@ -84,6 +64,8 @@ module NPU (
     input M_AXI_RVALID,
     output M_AXI_RREADY
 );
+    // Existing 32-bit AXI interface; the bring-up controller issues only
+    // single-beat aligned operations. Cache coherence is a later stage.
     assign M_AXI_AWLEN   = 8'h00;
     assign M_AXI_AWSIZE  = 3'b010;
     assign M_AXI_AWBURST = 2'b01;
@@ -92,8 +74,7 @@ module NPU (
     assign M_AXI_AWPROT  = 3'b000;
     assign M_AXI_AWQOS   = 4'b0000;
     assign M_AXI_AWUSER  = 16'h0000;
-    assign M_AXI_WSTRB   = 4'b1111;
-    assign M_AXI_BREADY  = 1'b1;
+    assign M_AXI_WLAST   = 1'b1;
 
     assign M_AXI_ARLEN   = 8'h00;
     assign M_AXI_ARSIZE  = 3'b010;
@@ -103,45 +84,17 @@ module NPU (
     assign M_AXI_ARPROT  = 3'b000;
     assign M_AXI_ARQOS   = 4'b0000;
     assign M_AXI_ARUSER  = 16'h0000;
-    assign M_AXI_RREADY  = 1'b1;
 
-    localparam STATE_IDLE = 3'd0;
-    localparam STATE_COMP = 3'd1;
-    localparam STATE_DONE = 3'd2;
-
-    reg [2:0] state_r;
-
-    always @(posedge clk or negedge rst_n) begin
-        if (!rst_n) begin
-            state_r  <= STATE_IDLE;
-            NPU_out  <= 32'd0;
-            NPU_done <= 1'b0;
-        end else begin
-            NPU_done <= 1'b0;
-            case (state_r)
-                STATE_IDLE: begin
-                    NPU_done <= 1'b0;
-                    if (NPU_start) begin
-                        if (funct3_i[2:0] == 3'b000) begin
-                            state_r <= STATE_COMP;
-                        end else begin
-                            state_r <= STATE_DONE;
-                        end
-                    end
-                end
-
-                STATE_COMP: begin
-                    NPU_out <= rs1_i + rs2_i + funct7_i;
-                    state_r <= STATE_DONE;
-                end
-
-                STATE_DONE: begin
-                    NPU_done <= 1'b1;
-                    state_r  <= STATE_IDLE;
-                end
-
-                default: state_r <= STATE_IDLE;
-            endcase
-        end
-    end
+    npu_dispatch dispatch (
+        .clk(clk), .rst_n(rst_n), .rs1(rs1_i), .rs2(rs2_i),
+        .funct3(funct3_i), .funct7(funct7_i), .cmd_valid(NPU_start),
+        .cmd_response(NPU_out), .cmd_done(NPU_done),
+        .araddr(M_AXI_ARADDR), .arvalid(M_AXI_ARVALID), .arready(M_AXI_ARREADY),
+        .rdata(M_AXI_RDATA), .rresp(M_AXI_RRESP), .rvalid(M_AXI_RVALID),
+        .rlast(M_AXI_RLAST), .rready(M_AXI_RREADY),
+        .awaddr(M_AXI_AWADDR), .awvalid(M_AXI_AWVALID), .awready(M_AXI_AWREADY),
+        .wdata(M_AXI_WDATA), .wstrb(M_AXI_WSTRB), .wvalid(M_AXI_WVALID),
+        .wready(M_AXI_WREADY), .bresp(M_AXI_BRESP), .bvalid(M_AXI_BVALID),
+        .bready(M_AXI_BREADY)
+    );
 endmodule

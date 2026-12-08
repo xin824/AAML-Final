@@ -19,7 +19,7 @@
 
 ### START 不等待 GEMM
 
-使用[既有 CPU–NPU 訊號](./Platform/hw/srcs/NPU.v#L27)：CPU 用 `NPU_start` 送出自訂指令，NPU 用 `NPU_out` 傳回結果，並用 `NPU_done` 通知 CPU 這條指令已完成。**`NPU_done` 是指令回覆，不是 GEMM 完成。**
+使用[既有 CPU–NPU 訊號](./Platform/hw/srcs/NPU.v#L7)：CPU 用 `NPU_start` 送出自訂指令，NPU 用 `NPU_out` 傳回結果，並用 `NPU_done` 通知 CPU 這條指令已完成。**`NPU_done` 是指令回覆，不是 GEMM 完成。**
 
 `START` 受理時即把工作狀態設為 `BUSY`，回覆 `ACCEPTED`，不等 DMA 或 GEMM；`STATUS` 只讀狀態，不推進工作。C 可以立即輪詢，也可以先做不依賴 Y、且不碰該筆工作所持有的記憶體的 CPU 工作，再查 `STATUS`。需要該筆 Y 的 LayerNorm 不得提前執行。
 
