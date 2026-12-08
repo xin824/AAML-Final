@@ -1,0 +1,116 @@
+# BERT-Medium NPU 設計（v1）
+
+本文件依 [Member C 的介面清單](https://claude.ai/artifact/XrXfSkWs3vwubQs82AEH8k) 順序定義 v1。**第 1–6 節是 v1 設計，第 7 節的優化不屬於 v1。** 依[官方規格](https://nycu-caslab.github.io/AAML2026/project/final_project.html)，維持既有 32-bit AXI 介面；cache coherence 使用另外的 req/ack，不改 AXI 介面。
+
+## 1. NPU 的呼叫方式
+
+### 指令編號
+
+沿用 RISC-V `CUSTOM-0`（`0x0B`）。v1 不提供逐欄設定參數的指令，也不使用範例的 `funct3=0/1/2`。
+
+| 指令 | `funct3` | `funct7` | `rs1` | `rs2` | 回傳值 |
+| --- | ---: | ---: | --- | --- | --- |
+| `START` | 3 | 0 | DDR descriptor 位址 | 96（descriptor 的 byte 數） | 受理結果 |
+| `STATUS` | 3 | 1 | 0 | 0 | 目前工作的狀態 |
+
+`START` 回傳 `0=ACCEPTED`、`1=REJECT_BUSY`、`2=BAD_ARG`（descriptor 位址或長度不符）。一次只允許一筆工作；拒絕時不影響原本的工作。收到 DDR descriptor 後才發現的格式錯誤，由 `STATUS` 回報。
+
+`STATUS` 的 bits [7:0] 為 `0=IDLE`、`1=BUSY`、`2=DONE`、`3=ERROR`。在 `ERROR` 時，bits [15:8] 為 `1=descriptor 無效`、`2=AXI 讀取失敗`、`3=AXI 寫入失敗`、`4=cache coherence 失敗`；非 `ERROR` 時這欄為 0，bits [31:16] 固定為 0。發生錯誤時不使用 Y；NPU 收尾本次尚未完成的存取後才回報終止。終止狀態保留到下一筆 `START` 被受理。
+
+### START 不等待 GEMM
+
+使用[既有 CPU–NPU 訊號](./Platform/hw/srcs/NPU.v#L27)：CPU 用 `NPU_start` 送出自訂指令，NPU 用 `NPU_out` 傳回結果，並用 `NPU_done` 通知 CPU 這條指令已完成。**`NPU_done` 是指令回覆，不是 GEMM 完成。**
+
+`START` 受理時即把工作狀態設為 `BUSY`，回覆 `ACCEPTED`，不等 DMA 或 GEMM；`STATUS` 只讀狀態，不推進工作。C 可以立即輪詢，也可以先做不依賴 Y、且不碰該筆工作所持有的記憶體的 CPU 工作，再查 `STATUS`。需要該筆 Y 的 LayerNorm 不得提前執行。
+
+### DDR descriptor
+
+C 填寫 descriptor，NPU 自行讀取。格式是 24 個 little-endian 32-bit words，起始位址需 4-byte 對齊。位址為 DDR byte address，stride 單位是 byte。
+
+| Word | 內容 |
+| --- | --- |
+| 0 | 版本，固定為 1 |
+| 1 | Flags：bit 0 為 W 的 DDR layout（0 = `[N][K]`，1 = `[K][N]`）；bit 1 為 Qparams 記錄數（0 = 共用一筆，1 = 每個輸出欄一筆）；其餘為 0 |
+| 2–5 | 依序為 X、W、Y、Qparams 的位址 |
+| 6–9 | 依序為 `M, N, K, batch_count` |
+| 10–12 | 依序為 X、W、Y 的 row stride；W 依實體 layout 解讀 |
+| 13–15 | 依序為 X、W、Y 的 batch stride；X/W 的 batch stride 為 0 表示在各 batch 重用同一份資料 |
+| 16–20 | 依序為 `x_offset, w_offset, y_zero_point, clamp_min, clamp_max`，均為有號整數 |
+| 21–23 | 保留，固定為 0 |
+
+FC 的 `batch_count=1`，不使用 batch stride。本模型 BMM 的 8 個 heads 以 `batch_count=8` 表達，不把 heads 合併成 M。Y 不得與本次讀取的資料重疊；不同 batch 的 Y 也不得寫到相同 bytes。
+
+## 2. NPU 的運算範圍
+
+- **只有一個共用 GEMM engine。** Engine 以 X 的 `[M][K]` 和片上 W 的 `[N][K]` 做 `Y = X · Wᵀ`。FC 和 `Q·Kᵀ` 的 DDR W 已是 `[N][K]`，直接載入。v1 不支援 X transpose。
+- **`P·V` 採 DDR 通用版。** V projection FC 照常產生 INT8 `V[token][head][channel]` 並寫回 DDR。B 在載入 `P·V` 時，把每個 head 的 `[K][N]` 重排為片上的 `[N][K]`；**C 不做 V transpose，也不配置 Vᵀ 暫存**。例如 8 heads × 64 channels 的緊密 V，令 `K=125, N=64, W row_stride=512, W batch_stride=64`，每個 token 的同一 head 有連續 64 bytes 可讀。
+- **尺寸按邏輯元素數傳入。** v1 處理 `M=1…125`、`K∈{64,125,512,2048}`、`N∈{2,64,125,512,2048}`。B 對齊 AXI word 後讀取有效 bytes，A 遮罩不完整 tile；**`K=125` 就傳 125**。DDR row stride 可以是 125；上游本來就用 stride 128 時也直接接受，但不要求 C 複製補齊。
+- **單列 FC 在 v1 一律送 NPU。** C 精簡版清單有 10 個 `M=1` 的 FC；v1 不加 CPU 尺寸分流。
+
+## 3. 量化參數由誰處理
+
+### 輸入 zero-point
+
+- **FC 由 C 在 Prepare 折入 bias。** FC 權重的 zero-point 是 0。定義 `input_offset = −input_zero_point`，則 `bias′[n] = bias[n] + input_offset × Σₖ W[n,k]`；沒有原始 bias 的話以 0 起算。C 用寬整數計算折入值，寫入 INT32 表。FC descriptor 的 `x_offset=w_offset=0`，A 跑有號 INT8 × INT8、INT32 累加，最後加一次 `bias′`，不重複扣 zero-point。
+- **BMM 由 A 處理兩側 offset。** C 填 `x_offset=−x_zero_point`、`w_offset=−w_zero_point`，A 在陣列入口做有號 9-bit 中心化，再做 9-bit × 9-bit、INT32 累加。無效 K lanes 不參與累加；不能把中心化前的 byte 0 當作量化的零。
+
+### Requant、output zero-point 與 clamp
+
+**C 準備參數，A 做 requant。** FC 的 bias 逐輸出欄，但同一個 FC 共用一組 multiplier/shift；BMM 全 operator 共用一組且 bias 為 0。原始模型雖有 FC per-channel weight scale，但[模板的 FC Prepare](./tflite-micro/tensorflow/lite/micro/kernels/fully_connected_common.cc#L55) 用單組 requant 參數。以原始模型與不變更的公開 Golden checker 在主機驗證：模板路徑 **5/5**、折入 bias 後的單組 requant **5/5**、改用 per-channel requant **0/5**。因此 v1 不從 weight metadata 自行改算逐欄 multiplier/shift。
+
+A 依[模板的 MultiplyByQuantizedMultiplier](./tflite-micro/tensorflow/lite/kernels/internal/common.h#L253) 做 bit-exact double rounding：正 shift 先左移，再做 `SaturatingRoundingDoublingHighMul`，負 shift 在乘法後用 `RoundingDivideByPOT`。不能以一次 rounding 取代。順序固定為：
+
+`INT32 累加 → 加 bias′（BMM 為 0）→ requant → 加 y_zero_point → clamp → INT8`
+
+一般 clamp 範圍是 `[-128,127]`；fused ReLU 令 `clamp_min=y_zero_point`、`clamp_max=127`。
+
+## 4. 記憶體排列
+
+- **FC weight 直接用模型裡的 `[N][K]` row-major。** 原始模型的固定權重隨 model blob 放在 [DDR 唯讀區](./Platform/sw/runtime/linker.ld#L25)，不是在 inference 時重排。雖然 blob 起點是 16-byte 對齊，原始 FC weight payload 的起點有些只有 4-byte 對齊（相對 blob 的 offset mod 16 為 4 或 12）。v1 不要求 16-byte 對齊、不重搬 weights。
+- **X 與 Y 是 INT8 row-major。** X 邏輯為 `[M][K]`，Y 為 `[M][N]`；FC 的 W 為 `[N][K]`，BMM 右矩陣依 layout flag。descriptor 的 row/batch stride 決定實際位址，不從矩陣尺寸推斷有 padding。INT8 tensor 的 base/stride 不要求 4-byte、16-byte 或 32-byte 對齊；B 使用對齊的 AXI word 取出有效 bytes，並用 `WSTRB` 寫部分 word，保留 Y 以外的 bytes。
+- **Qparams 每筆固定是三個 little-endian INT32：`{bias, mult, shift}`**，共 12 bytes，表起點需 4-byte 對齊。FC 每個輸出欄一筆（bias 欄存 `bias′`，mult/shift 重複同一組）；BMM 共用一筆 `{0, mult, shift}`。C 在 Prepare 寫到 DDR，descriptor 只帶表位址；參數不變時不需每次 inference 重建。NPU 載入後在片上跨 M 列重用，不為每個輸出讀一次 DDR。
+- **C 不配置額外 layout scratch。** FC 不需要；BMM 的 V 重排和 odd-stride 處理由 B 在載入時完成。片上為了 bank 排列而留的 padding 是 A/B 的本地儲存，不是 C 的 DDR scratch。
+
+## 5. Tiling 由誰負責
+
+**C 每個 FC 或 BMM 只送一次 `START`，NPU 跑完整個 operator，包含所有 heads。** B 負責 AXI burst、DDR 位址生成、排 batch／weight slab／activation stripe、ping-pong slot 和結果寫回。A 負責 local BRAM banking、PE microtile、partial sum、requant 和 tile 內的結果輸出。B 直接填 A 的 local tile slots，不在 DMA 外再複製一套 A/W tile buffer。
+
+v1 使用 **8×16 PE**。一個 weight slab 最多 64 個輸出欄（4 組 16 欄），一個 activation stripe 最多 8 個輸入列；兩者都容納完整 K，按最大 `K=2048` 配置：
+
+| 片上儲存 | Ping-pong 兩份的 INT8 payload |
+| --- | ---: |
+| W：每 slot `64 × 2048` | 256 KiB |
+| X：每 slot `8 × 2048` | 32 KiB |
+| 合計（不含 Qparams、結果和控制） | 288 KiB |
+
+**PE 內是 output-stationary。** 同一個輸出在 K 方向的 INT32 partial sum 留在 PE；X 和 W 隨 K 送入。**片上有 weight reuse**：B 將一個 W slab 從 DDR 載入一次，重用於該 batch 的所有 M stripes，再換下一個 slab。Ping-pong slot 讓下一塊資料可在當前 tile 計算時載入。
+
+C 不傳 PE 數量、slab 寬度或 BRAM 容量，也不按 tile 拆指令。上述數字是 A/B 的 v1 配置，不是 HW/SW ABI。
+
+## 6. Cache coherence：由 B 用硬體處理
+
+### START 自動觸發，不加 CBO 或模式指令
+
+B 用 CPU D-cache ↔ NPU 的 req/ack 完成以下流程：
+
+1. `START` 受理後，先 clean descriptor 涵蓋的 dirty cache lines 並等 ack，再用 AXI 讀 descriptor。接著 clean X、W、Qparams 涵蓋的 dirty lines。**對 Y 涵蓋的 dirty lines 也先 clean**，避免稍後舊 cache line 寫回蓋掉新結果，並保留 Y 以外但共用該 line 的 bytes。
+2. NPU 執行 DMA 和 GEMM，用 byte strobe 寫回有效 Y bytes。
+3. 等 Y 的 AXI 寫入完成，再 invalidate Y 覆蓋的 cache lines；等 invalidate ack 才讓 `STATUS` 回 `DONE`。不直接丟棄整顆 D-cache 的 dirty 資料。
+
+C 不呼叫 `cbo_clean()` 或 `cbo_invalidate()`，也不另發 coherence 指令。**直接輪詢和 CPU/NPU 重疊執行用同一套硬體流程。**
+
+### Cache-line 對齊和 CPU 的記憶體使用規則
+
+現有 D-cache cache line 是 [32 bytes](./Platform/hw/srcs/sources_1/imports/dcache_pro.v#L79)。
+
+- **直接輪詢**：C 在 `START` 後只查 `STATUS`，`DONE` 前不讀寫 Y 覆蓋的 cache lines，也不修改 X、W、descriptor 或 Qparams。Y 不必 32-byte 對齊，可直接用 tensor arena 中的緊密輸出，不另做對齊複製。
+- **重疊執行**：C 必須讓 Y 的起始位址對齊 32 bytes，把整塊 Y 的**配置大小**向上補到 32 bytes 的倍數，並保留末端的補齊空間，不與其他資料共用 cache line。這不是補每一列，也不改 M/N 或 row stride。從 `START` 受理到 `DONE`，CPU 只做不依賴 Y、且不碰 Y 所在 cache lines 的工作；也不覆寫 NPU 正在用的輸入、descriptor 或 Qparams。
+- 32-byte 對齊是 C 選擇重疊執行時的配置規則，不加硬體 mode bit。唯讀模型權重不用為了 cache line 重搬。
+
+## 7. 可嘗試的其他方向（不屬於 v1）
+
+1. **V projection 與 `P·V` 片上融合。** 先做 C 精簡版的六個 P 已知、`M=1` 的運算：FC 算完一個 head 的 V 並做完自己的 requant，將其留在約 8 KiB 的片上 buffer，直接切換同一顆陣列算該 head 的 `P·V`，再處理下一個 head。V 不往返 DDR。
+2. **DDR 版的 V 重排移到 FC 寫回端。** B 先在片上收集同一 channel 的多個 token，再以 burst 寫成 `Vᵀ[head][channel][token]`。比較這條路徑和 v1 的載入端重排，不採逐 byte 跳位址寫 DDR。
+3. **FFN2 跳零。** 用 `量化值 == zero_point` 判定實數零；先量整塊可跳過的比例與 metadata／控制成本，不把 C 報告的逐元素稀疏率直接視為週期節省。
+4. **FFN 融合。** 將 FFN1 的 INT8 requant 和 fused ReLU 結果留在片上再交給 FFN2。省 DDR 中間寫讀，但不省略中間量化或 clamp。
+5. **常數 `P·V` 化成 reduction。** 只有同一個 `(head, query)` 的 P 在所有 tokens 上相同時，才能沿 K 累加中心化後的 V，再乘上中心化後的 P 常數；保留原本的 requant、rounding 和 clamp，不直接換成平均。
