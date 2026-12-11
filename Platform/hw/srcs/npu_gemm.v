@@ -133,7 +133,11 @@ module npu_gemm (
     end
     for (r = 0; r < ROWS; r = r + 1) begin : gen_pe_row
         for (c = 0; c < COLS; c = c + 1) begin : gen_pe_col
-            reg [9:0] x_forward, w_forward;
+            // Keep the operand forwarding in fabric flip-flops. Absorbed into
+            // DSP48 A/B registers they form ACOUT/BCOUT->ACIN/BCIN cascades
+            // with ~0.5 ns of delay, which fail hold (-0.007 ns) against the
+            // template's duplicate CLK100MHZ definition (.xdc may not change).
+            (* keep = "true" *) reg [9:0] x_forward, w_forward;
             reg signed [31:0] sum;
             (* use_dsp = "yes" *) reg signed [17:0] product;
             reg product_valid;
