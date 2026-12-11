@@ -44,14 +44,55 @@
 make -C Platform/hw/tests/npu test
 ```
 
-§3 控制器只做單 beat AXI，未接 burst DMA、cache coherence 或實機 TFLM driver；§4、§5 不因此視為完成。未修改官方 Golden 測資或評分機制。
+§3 控制器只做單 beat AXI，未接 burst DMA、cache coherence 或實機 TFLM driver；這些已由 §4 的 B 實作取代。未修改官方 Golden 測資或評分機制。
 
 ## 4. A/B/C 整合：DMA、coherence 與端到端
 
-- [ ] **[B] 完成 v1 DMA**：保留 32-bit AXI，支援 DDR 的 W `[N][K]` 與 `[K][N]`。`P·V` 的 V 保持 `[token][head][channel]` 寫回，B 載入時直接重排到 A 的 W slot；處理 row/batch stride、非對齊讀取、burst 尾端及部分 word 的 `WSTRB`。
-- [ ] **[A/B] 驗證搬運不破壞結果**：跑 8 個可區分的 heads、實際 V 的 interleaved stride、輸入 batch stride 為 0 的重用情況、DDR row stride 125/128、非 word-aligned base 和 `N=125` 的 Y。用不同的前後哨兵 bytes 檢查 `WSTRB` 沒改到 Y 外；在跨 4 KiB、AXI stall、讀寫錯誤和連續 commands 下檢查結果與完成狀態。
-- [ ] **[B] 完成硬體 coherence req/ack**：先 clean descriptor 再讀，資料 DMA 前 clean 輸入／Qparams 與 dirty Y lines；等 AXI 寫回及 Y invalidate ack 後才回 `DONE`。不靠 CBO 或新的執行模式訊號。
+- [x] **[B] 完成 v1 DMA**：保留 32-bit AXI，支援 DDR 的 W `[N][K]` 與 `[K][N]`。`P·V` 的 V 保持 `[token][head][channel]` 寫回，B 載入時直接重排到 A 的 W slot；處理 row/batch stride、非對齊讀取、burst 尾端及部分 word 的 `WSTRB`。
+- [x] **[A/B] 驗證搬運不破壞結果**：跑 8 個可區分的 heads、實際 V 的 interleaved stride、輸入 batch stride 為 0 的重用情況、DDR row stride 125/128、非 word-aligned base 和 `N=125` 的 Y。用不同的前後哨兵 bytes 檢查 `WSTRB` 沒改到 Y 外；在跨 4 KiB、AXI stall、讀寫錯誤和連續 commands 下檢查結果與完成狀態。
+- [x] **[B] 完成硬體 coherence req/ack**：先 clean descriptor 再讀，資料 DMA 前 clean 輸入／Qparams 與 dirty Y lines；等 AXI 寫回及 Y invalidate ack 後才回 `DONE`。不靠 CBO 或新的執行模式訊號。
 - [ ] **[A/B/C] 驗證 coherence 和同步**：B 注入延遲的 ack／AXI write response，C 準備「descriptor/輸入仍 dirty、CPU 有舊 Y、Y 與其他 bytes 共用 dirty line」測例，A 協助比對。分別跑緊密未對齊 Y 的輪詢，以及 32-byte 對齊、獨占 cache lines 的 Y 加 CPU 獨立工作。確認 `DONE` 不提前、CPU 讀到新 Y、鄰接資料不變、沒呼叫軟體 CBO。mock 只驗握手；正式 coherence 還要在整機驗證。
 - [ ] **[C] 接回 TFLM**：依規格把 FC/BMM 修改放入 [tflm_patches](./Platform/sw/tflm_patches)。每個 operator 只送一次 `START`，`M=1` 的 FC 也送 NPU；不為 Vᵀ 或 stride 128 另外配置 C 的 scratch。
 - [ ] **[B/C/A] 上板對 Golden**：B 整合並建置 bitstream，C 用提交所選的模型跑未修改的五筆 [公開 Golden 測資](./Platform/sw/models/public_testbench.h) 並紀錄 inference cycles。A 核對 FC/BMM 確實走 NPU；若結果不合，先比對第一個不同的 operator 之 INT8，再追到數值或 DMA/coherence。
+
+**B 實作（模擬已驗證，尚未上板）：**
+
+- **DMA**：[npu_axi_rd.v](./Platform/hw/srcs/npu_axi_rd.v) 讀取時，每列 DDR row 一個 span，用最多 16 beats 的 INCR burst 讀，不跨 4 KiB，最多同時 4 個 burst 在途，再拆成 bytes 依序交出。[npu_axi_wr.v](./Platform/hw/srcs/npu_axi_wr.v) 寫回時，每個 tile row 是一段 ≤16 bytes 的 Y，以 burst 寫出，部分 word 用 `WSTRB`。
+- **排程**：[npu_dispatch.v](./Platform/hw/srcs/npu_dispatch.v) 讓「發 span」「寫入 A 的 slot」「跑 microtile 並寫回 Y」三件事同時進行。ping-pong slot 讓下一個 X stripe／W slab 在目前這塊計算時就開始載入。`[K][N]` 的 V 在載入時直接重排成 slab。descriptor 的 DDR 範圍檢查改用逐位元乘法器，避免單一 cycle 的 32×32 乘法。
+- **Coherence**：NPU 端是 req/ack 埠，CPU 端是 [dcache_npu_arb.v](./Platform/hw/srcs/sources_1/imports/dcache_npu_arb.v) 加上 `dcache_pro` 的範圍 walk。流程與介面見 [DESIGN.md §6](./DESIGN.md)。[MMIO.bd](./Platform/hw/srcs/sources_1/bd/MMIO/MMIO.bd) 已連好 6 條訊號，並通過 Vivado `validate_bd_design`。
+
+**Verilator 結果：**
+
+- [abi_test.cc](./Platform/hw/tests/npu/abi_test.cc) 在隨機 AXI stall、多筆在途的 burst 下，跑了：
+  - 多 slab 的 FC（row stride 515、Y 跨 4 KiB）；
+  - FFN2 的 `K=2048` 子矩陣，以及 FFN1 型 `N=2048`（32 個 slab）；
+  - 8 個交錯 heads 的 `Q·Kᵀ`（Y row stride 128）；
+  - 8 heads 的 `P·V`，V／Y 為 interleaved，P 的 row stride 125 和 128 各一次；
+  - X batch stride 0 的單列 `P·V`；
+  - coherence 測例；
+  - 各種錯誤後再啟動。
+
+  共 **365,315** 個 INT8 bytes 相符，每個 byte 只寫一次，前後的哨兵 bytes 都沒變。
+- 同一測試也確認：
+  - clean ack 之前不讀 DDR；
+  - 最後一筆 B 回應之後才 invalidate Y，ack 之後才回 `DONE`；
+  - descriptor／輸入在 cache 裡仍是 dirty 時，結果仍正確；
+  - CPU 原本有舊的 Y lines 時，`DONE` 後讀到新 Y；
+  - 和 Y 共用 line 的 dirty bytes 沒被蓋掉；
+  - 對齊的 Y 加上 CPU 同時工作時，結果正確；
+  - 讀、寫、coherence 錯誤都會回報。
+- [dcache_coh_test.cc](./Platform/hw/tests/npu/dcache_coh_test.cc) 用真實的 arbiter + `dcache_pro`，CPU 隨機做 load／store／CBO／fence.i，NPU 在隨機的 cycle 發 clean 與 Y 範圍 walk（含有間隙 lines 的 strided Y）。CBO 和實際的 `lsu.v` 一樣是 level，會保持到回應之後 2 個 cycle；另有定向測試，專門在 CBO 剛完成、level 還沒放掉時啟動 walk。檢查項目：
+  - 每個回應都屬於一筆在途的存取，不會多出 valid；
+  - CPU 永遠讀到最新值，包括被 walk 擋住、之後才重送的請求；
+  - clean ack 時，DDR 等於架構上的記憶體內容；
+  - `DONE` 後 CPU 讀到 NPU 寫的 Y。
+- 另外故意改壞 RTL 確認測試抓得到：拿掉 Y invalidate、拿掉範圍內 clean lines 的 invalidate、範圍 walk 丟掉 dirty line 不寫回、arbiter 把仍保持著的 CBO level 當成新請求重送，都會讓測試失敗。
+
+**Vivado（65 MHz，scratch 複本完整 build）**：setup WNS +0.065 ns、hold WHS +0.010 ns，0 條違規；全晶片 LUT 56.6%、FF 29.9%、BRAM 68.1%、DSP 100%。
+
+- 最差的 setup 路徑在 CPU 原本的分支 redirect（EX forwarding → 分支比較 → 指令 buffer），不經過 NPU 或 D-cache arbiter。餘量很小，之後改動 CPU 或 NPU 都要重跑 build 確認。
+- 改動前（`dc580bc`）在 setup 有 7525 個端點失敗（WNS −11.702 ns），來源是舊 dispatch 在單一 cycle 內做 32×32 乘法；另外有 18 條 hold 違規（−0.007 ns）。
+- hold 違規的成因：模板 xdc 和 clk_wiz 對 `CLK100MHZ` 各定義一次 clock，產生兩份重複定義的 `clk_out2`，Vivado 在兩者之間檢查 DSP 的 `BCOUT→BCIN` cascade 時算出負值。依 TA QA，xdc 不能改，所以改在 [npu_gemm.v](./Platform/hw/srcs/npu_gemm.v) 的 `x_forward`／`w_forward` 加 `(* keep = "true" *)`，讓轉送改走 fabric FF。電路邏輯不變，多用約 1.4k FF。
+
+**目前效能瓶頸**：A 的 local buffer 每 cycle 只能寫入 1 byte，所以 operator 主要受載入速度限制。例如 FC `(9,125,512)` 約 78k cycles，幾乎等於要載入的 W+X bytes 數。把 `npu_gemm` 的 X/W 寫入埠加寬到每 cycle 4 bytes（和 32-bit AXI 相同），可以直接縮短載入時間，這部分要 A 配合。
 
