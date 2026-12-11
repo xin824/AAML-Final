@@ -42,6 +42,15 @@ module dcache_pro(
 	input writeback_i,
 	input clean_all_i,       // fence.i: write back every dirty line (level, held until clean_done_o)
 	output clean_done_o,     // one-cycle pulse when the whole-cache writeback walk has finished
+	// NPU coherence (dcache_npu_arb.v): the same 512-set walk, restricted to
+	// lines whose address {tag,index} lies in [range_lo_i, range_hi_i]; each
+	// such line is written back if dirty and then invalidated. Level, held
+	// until clean_done_o. walk_error_o: a write-back of this walk failed
+	// (valid with clean_done_o).
+	input range_flush_i,
+	input [26:0] range_lo_i,
+	input [26:0] range_hi_i,
+	output walk_error_o,
 	
 	// mem interface //
 	output reg [31:0] mem_addr,
@@ -142,9 +151,32 @@ module dcache_pro(
 	reg [8:0]walk_idx;
 	reg walk_way;
 	reg [17:0]walk_tag;
-	wire walk_dty0 = vld_0 & dty_0;
-	wire walk_dty1 = vld_1 & dty_1;
+	reg walk_range;   // This walk is an NPU range flush, not fence.i.
+	reg walk_err;
+	wire [26:0] walk_line0 = {tag_0, walk_idx};
+	wire [26:0] walk_line1 = {tag_1, walk_idx};
+	wire walk_in0 = ~walk_range | (walk_line0 >= range_lo_i && walk_line0 <= range_hi_i);
+	wire walk_in1 = ~walk_range | (walk_line1 >= range_lo_i && walk_line1 <= range_hi_i);
+	wire walk_dty0 = vld_0 & dty_0 & walk_in0;
+	wire walk_dty1 = vld_1 & dty_1 & walk_in1;
+	// Range flush: clean lines in range are invalidated during the scan.
+	wire walk_cln0 = walk_range & vld_0 & ~dty_0 & walk_in0;
+	wire walk_cln1 = walk_range & vld_1 & ~dty_1 & walk_in1;
 	assign clean_done_o = (cs == CL_DONE);
+	assign walk_error_o = walk_err;
+
+	always@(posedge clk or negedge rst_n)begin
+		if(!rst_n)begin
+			walk_range <= 0;
+			walk_err <= 0;
+		end
+		else if(cs == IDLE)begin
+			walk_range <= range_flush_i & ~clean_all_i;
+			walk_err <= 0;
+		end
+		else if(cs == CL_WMEND && wm_complete && !wm_success)
+			walk_err <= 1;
+	end
 
 	always@(posedge clk or negedge rst_n)begin
 		if(!rst_n)begin
@@ -207,7 +239,7 @@ module dcache_pro(
     always@(*)begin
         ns = IDLE;
 		case(cs)
-			IDLE :  if(clean_all_i)
+			IDLE :  if(clean_all_i | range_flush_i)
 						ns = CL_SCAN;
 					else if(flush_i | writeback_i)begin
 						ns = (match1 & dty_1 | match0 & dty_0) ? WM : IDLE;
@@ -307,8 +339,12 @@ module dcache_pro(
 					end
 				    else if(rm_complete & ~rm_success)
 				        {exception_saf,exception_laf} = {hold_cpu_wr,~hold_cpu_wr};
-			CL_WMEND: if(wm_complete)   // clear dirty even on a failed write, so the walk always terminates
+			CL_SCAN: if(~(walk_dty0 | walk_dty1))
+						wr_vld = {walk_cln1, walk_cln0}; // vld_i = 0: drop clean lines in range
+			CL_WMEND: if(wm_complete)begin   // clear dirty even on a failed write, so the walk always terminates
 						wr_dty = {walk_way, ~walk_way};
+						wr_vld = walk_range ? {walk_way, ~walk_way} : 2'b00;
+					end
 			RECOMP: begin
                         //cpu_wr = {(hold_tag_i == tag_1) & hold_cpu_wr, (hold_tag_i == tag_0) & hold_cpu_wr};
                         cpu_wr = {lru & hold_cpu_wr, ~lru & hold_cpu_wr};

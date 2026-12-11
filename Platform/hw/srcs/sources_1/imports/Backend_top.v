@@ -63,7 +63,15 @@ module Backend_top (
     output NPU_start, 
 	input NPU_done, 
 	output [ 3:0] funct3_o, 
-	output [31:0] funct7_o
+	output [31:0] funct7_o,
+
+    // NPU D-cache coherence (see dcache_npu_arb.v)
+    input         npu_coh_req_i,
+    input         npu_coh_op_i,
+    input  [31:0] npu_coh_lo_i,
+    input  [31:0] npu_coh_hi_i,
+    output        npu_coh_ack_o,
+    output        npu_coh_err_o
 );
 
 wire EX_done, EX_pc_valid_out, EX_is_br_out, EX_is_j_out, br_taken, EX_fetch_invalid_out;
@@ -683,13 +691,42 @@ wire [4:0]  wb_rd         = MEM_rd;
 wire        wb_reg_wr_en  = mem_writeback_valid ? MEM_mem_rd_en : MEM_reg_wr_en;
 wire [31:0] wb_result     = mem_writeback_valid ? mem_writeback_value : MEM_result;
 
+// The NPU's coherence walks share the D-cache with MEM; the CPU sees only
+// its own responses (a request that meets an NPU walk is replayed after it).
+wire [31:0] dc_addr, dc_data;
+wire [ 3:0] dc_mask;
+wire        dc_rd, dc_wr, dc_flush, dc_invalidate, dc_writeback, dc_clean_all;
+wire        dc_range_flush, dc_rdy, dc_clean_done, dc_walk_error;
+wire [26:0] dc_range_lo, dc_range_hi;
+
+dcache_npu_arb m_dcache_arb (
+    .clk              (clk), .rst_n            (rst_n),
+    .cpu_addr_i       (mem_dcache_daddr), .cpu_data_i       (mem_dcache_data),
+    .cpu_mask_i       (mem_dcache_mask), .cpu_rd_i         (mem_dcache_req_rd),
+    .cpu_wr_i         (mem_dcache_req_wr), .cpu_flush_i      (mem_dcache_flush),
+    .cpu_invalidate_i (mem_dcache_invalidate), .cpu_writeback_i  (mem_dcache_writeback),
+    .cpu_clean_all_i  (mem_dcache_clean_all), .cpu_clean_done_o (dcache_clean_done),
+    .npu_req_i        (npu_coh_req_i), .npu_op_i         (npu_coh_op_i),
+    .npu_lo_i         (npu_coh_lo_i), .npu_hi_i         (npu_coh_hi_i),
+    .npu_ack_o        (npu_coh_ack_o), .npu_err_o        (npu_coh_err_o),
+    .dc_addr_o        (dc_addr), .dc_data_o        (dc_data), .dc_mask_o        (dc_mask),
+    .dc_rd_o          (dc_rd), .dc_wr_o          (dc_wr), .dc_flush_o       (dc_flush),
+    .dc_invalidate_o  (dc_invalidate), .dc_writeback_o   (dc_writeback),
+    .dc_clean_all_o   (dc_clean_all), .dc_range_flush_o (dc_range_flush),
+    .dc_range_lo_o    (dc_range_lo), .dc_range_hi_o    (dc_range_hi),
+    .dc_rdy_i         (dc_rdy), .dc_vld_i         (dcache_in_valid_i),
+    .dc_clean_done_i  (dc_clean_done), .dc_walk_error_i  (dc_walk_error)
+);
+
 dcache_pro m_dcache (
-    .clk               (clk), .rst_n             (rst_n), .cpu_daddr_i       (mem_dcache_daddr),
-    .cpu_data_i        (mem_dcache_data), .mask_i            (mem_dcache_mask), .cpu_req_wr        (mem_dcache_req_wr),
-    .cpu_req_rd        (mem_dcache_req_rd), .cpu_data_o        (dcache_in_value_i), .dcache_rdy_o      (),
-    .dcache_data_vld_o (dcache_in_valid_i), .d_exception       (), .hit_o             (dcache_hit_o), .invalidate_i      (mem_dcache_invalidate),
-    .flush_i           (mem_dcache_flush), .writeback_i       (mem_dcache_writeback), .mem_addr          (dbus_rm_addr),
-    .clean_all_i       (mem_dcache_clean_all), .clean_done_o      (dcache_clean_done),
+    .clk               (clk), .rst_n             (rst_n), .cpu_daddr_i       (dc_addr),
+    .cpu_data_i        (dc_data), .mask_i            (dc_mask), .cpu_req_wr        (dc_wr),
+    .cpu_req_rd        (dc_rd), .cpu_data_o        (dcache_in_value_i), .dcache_rdy_o      (dc_rdy),
+    .dcache_data_vld_o (dcache_in_valid_i), .d_exception       (), .hit_o             (dcache_hit_o), .invalidate_i      (dc_invalidate),
+    .flush_i           (dc_flush), .writeback_i       (dc_writeback), .mem_addr          (dbus_rm_addr),
+    .clean_all_i       (dc_clean_all), .clean_done_o      (dc_clean_done),
+    .range_flush_i     (dc_range_flush), .range_lo_i        (dc_range_lo), .range_hi_i        (dc_range_hi),
+    .walk_error_o      (dc_walk_error),
     .rm_rdy            (dbus_rm_rdy), .rm_data           (dbus_rm_data), .rm_success        (dbus_rm_success),
     .rm_complete       (dbus_rm_complete), .rm_vld            (dbus_rm_vld), .wm_rdy            (dbus_wm_rdy),
     .wm_data           (dbus_wm_data), .wm_vld            (dbus_wm_vld), .wm_success        (dbus_wm_success),

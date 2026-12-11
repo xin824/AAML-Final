@@ -60,7 +60,15 @@ module CPU(
     output        npu_start,
     input         npu_done,
     output [3:0]  npu_funct3,
-    output [31:0] npu_funct7
+    output [31:0] npu_funct7,
+
+    // NPU D-cache coherence request (NPU.v coh_*): level until the ack pulse.
+    input         npu_coh_req,
+    input         npu_coh_op,
+    input  [31:0] npu_coh_lo,
+    input  [31:0] npu_coh_hi,
+    output        npu_coh_ack,
+    output        npu_coh_err
 );
 
     wire        cpu_req_inst;
@@ -172,7 +180,14 @@ module CPU(
         .NPU_start        (npu_start),
         .NPU_done         (npu_done),
         .funct3_o         (npu_funct3),
-        .funct7_o         (npu_funct7)
+        .funct7_o         (npu_funct7),
+
+        .npu_coh_req_i    (npu_coh_req),
+        .npu_coh_op_i     (npu_coh_op),
+        .npu_coh_lo_i     (npu_coh_lo),
+        .npu_coh_hi_i     (npu_coh_hi),
+        .npu_coh_ack_o    (npu_coh_ack),
+        .npu_coh_err_o    (npu_coh_err)
     );
 
     assign ibus_req_rm = fe_req_rm & ~cpu_ifetch_hold;
