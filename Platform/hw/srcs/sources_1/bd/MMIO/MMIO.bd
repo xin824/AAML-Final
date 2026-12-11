@@ -1741,6 +1741,28 @@
             "direction": "I",
             "left": "31",
             "right": "0"
+          },
+          "coh_req_o": {
+            "direction": "O"
+          },
+          "coh_op_o": {
+            "direction": "O"
+          },
+          "coh_lo_o": {
+            "direction": "O",
+            "left": "31",
+            "right": "0"
+          },
+          "coh_hi_o": {
+            "direction": "O",
+            "left": "31",
+            "right": "0"
+          },
+          "coh_ack_i": {
+            "direction": "I"
+          },
+          "coh_err_i": {
+            "direction": "I"
           }
         },
         "addressing": {
@@ -2090,6 +2112,28 @@
             "direction": "O",
             "left": "31",
             "right": "0"
+          },
+          "npu_coh_req": {
+            "direction": "I"
+          },
+          "npu_coh_op": {
+            "direction": "I"
+          },
+          "npu_coh_lo": {
+            "direction": "I",
+            "left": "31",
+            "right": "0"
+          },
+          "npu_coh_hi": {
+            "direction": "I",
+            "left": "31",
+            "right": "0"
+          },
+          "npu_coh_ack": {
+            "direction": "O"
+          },
+          "npu_coh_err": {
+            "direction": "O"
           }
         },
         "addressing": {
@@ -2281,6 +2325,18 @@
           "icache_axiBus_bridge_0/mem_addr"
         ]
       },
+      "CPU_0_npu_coh_ack": {
+        "ports": [
+          "CPU_0/npu_coh_ack",
+          "NPU_0/coh_ack_i"
+        ]
+      },
+      "CPU_0_npu_coh_err": {
+        "ports": [
+          "CPU_0/npu_coh_err",
+          "NPU_0/coh_err_i"
+        ]
+      },
       "CPU_0_npu_funct3": {
         "ports": [
           "CPU_0/npu_funct3",
@@ -2332,6 +2388,30 @@
         "ports": [
           "NPU_0/NPU_out",
           "CPU_0/npu_out"
+        ]
+      },
+      "NPU_0_coh_hi_o": {
+        "ports": [
+          "NPU_0/coh_hi_o",
+          "CPU_0/npu_coh_hi"
+        ]
+      },
+      "NPU_0_coh_lo_o": {
+        "ports": [
+          "NPU_0/coh_lo_o",
+          "CPU_0/npu_coh_lo"
+        ]
+      },
+      "NPU_0_coh_op_o": {
+        "ports": [
+          "NPU_0/coh_op_o",
+          "CPU_0/npu_coh_op"
+        ]
+      },
+      "NPU_0_coh_req_o": {
+        "ports": [
+          "NPU_0/coh_req_o",
+          "CPU_0/npu_coh_req"
         ]
       },
       "clk_in_1": {

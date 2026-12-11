@@ -81,7 +81,13 @@
         "M_AXI_RRESP": [ { "direction": "in", "size_left": "1", "size_right": "0", "driver_value": "0" } ],
         "M_AXI_RLAST": [ { "direction": "in", "driver_value": "0" } ],
         "M_AXI_RVALID": [ { "direction": "in", "driver_value": "0" } ],
-        "M_AXI_RREADY": [ { "direction": "out" } ]
+        "M_AXI_RREADY": [ { "direction": "out" } ],
+        "coh_req_o": [ { "direction": "out" } ],
+        "coh_op_o": [ { "direction": "out" } ],
+        "coh_lo_o": [ { "direction": "out", "size_left": "31", "size_right": "0" } ],
+        "coh_hi_o": [ { "direction": "out", "size_left": "31", "size_right": "0" } ],
+        "coh_ack_i": [ { "direction": "in" } ],
+        "coh_err_i": [ { "direction": "in" } ]
       },
       "interfaces": {
         "M_AXI": {
