@@ -94,5 +94,10 @@ make -C Platform/hw/tests/npu test
 - 改動前（`dc580bc`）在 setup 有 7525 個端點失敗（WNS −11.702 ns），來源是舊 dispatch 在單一 cycle 內做 32×32 乘法；另外有 18 條 hold 違規（−0.007 ns）。
 - hold 違規的成因：模板 xdc 和 clk_wiz 對 `CLK100MHZ` 各定義一次 clock，產生兩份重複定義的 `clk_out2`，Vivado 在兩者之間檢查 DSP 的 `BCOUT→BCIN` cascade 時算出負值。依 TA QA，xdc 不能改，所以改在 [npu_gemm.v](./Platform/hw/srcs/npu_gemm.v) 的 `x_forward`／`w_forward` 加 `(* keep = "true" *)`，讓轉送改走 fabric FF。電路邏輯不變，多用約 1.4k FF。
 
+**上板（2026-12-15）**：
+- 以 TFLM 公式作 C 端參考的裸機 FC 測試（4×64×64），48 個 job 全部正確。
+- 上板時發現並修正一個 race：這顆 CPU 發出 load/store 後會繼續執行，`START` 前一筆走 slow path（非對齊、CBO）的 store 可能晚於 NPU 的 clean walk 才進 cache，NPU 因而讀到舊資料。實機上「非對齊 store 緊接 `START`」8 次中 8 次結果錯誤。
+- 修法：arbiter 等 CPU 的 MEM 階段清空（`mem_busy | mem_req`）才開始 walk；`dcache_coh_test.cc` 加入依 MEM 時序的「store 後緊接 `START`」測試。修正後實機 race 測試 48/48 正確；5 筆公開 Golden 全部 PASS（推論尚未接 NPU，共 263,122,847,242 cycles，和模板 baseline 相同）；timing WNS +0.050 ns、WHS +0.015 ns。
+
 **目前效能瓶頸**：A 的 local buffer 每 cycle 只能寫入 1 byte，所以 operator 主要受載入速度限制。例如 FC `(9,125,512)` 約 78k cycles，幾乎等於要載入的 W+X bytes 數。把 `npu_gemm` 的 X/W 寫入埠加寬到每 cycle 4 bytes（和 32-bit AXI 相同），可以直接縮短載入時間，這部分要 A 配合。
 

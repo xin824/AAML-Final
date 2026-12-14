@@ -1,8 +1,12 @@
 `timescale 1ns / 1ps
 
 // D-cache port shared by the CPU's MEM stage and the NPU's coherence
-// requests (NPU.v coh_*). The NPU gets the cache only when it is idle and no
-// CPU access is in flight; it then runs one dcache_pro walk:
+// requests (NPU.v coh_*). The NPU gets the cache only when it is idle and the
+// CPU has no memory instruction in flight (cpu_mem_busy_i): the CPU keeps
+// executing after dispatching a load/store, so START can run while an older
+// store is still on its way (a slow-path one reaches the cache ~3 cycles
+// later). Waiting for MEM to drain puts every store issued before START into
+// the cache before the walk. It then runs one dcache_pro walk:
 //   op 0: write back every dirty line (the fence.i walk);
 //   op 1: write back + invalidate every line in [lo, hi] (range walk).
 // The walk's clean_done is turned into npu_ack_o (with the walk error) and is
@@ -30,6 +34,7 @@ module dcache_npu_arb (
     input  wire        cpu_writeback_i,
     input  wire        cpu_clean_all_i,
     output wire        cpu_clean_done_o,
+    input  wire        cpu_mem_busy_i,   // MEM.v: a memory instruction is in flight
 
     // NPU side
     input  wire        npu_req_i,
@@ -69,7 +74,7 @@ module dcache_npu_arb (
     wire cbo_new = (cpu_flush_i | cpu_invalidate_i | cpu_writeback_i) & ~cbo_seen;
     wire cpu_pulse = cpu_rd_i | cpu_wr_i | cbo_new;
     wire npu_start = npu_req_i && !npu_active && !npu_ack_o && !cpu_busy &&
-                     !cpu_clean_all_i && !replay_valid && dc_rdy_i;
+                     !cpu_mem_busy_i && !cpu_clean_all_i && !replay_valid && dc_rdy_i;
     wire pass = !npu_active && !npu_start && !replay_valid;
     wire replay_fire = replay_valid && !replay_issued && !npu_active && !npu_start &&
                        !cpu_busy && dc_rdy_i;

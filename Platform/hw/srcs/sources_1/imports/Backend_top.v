@@ -706,6 +706,7 @@ dcache_npu_arb m_dcache_arb (
     .cpu_wr_i         (mem_dcache_req_wr), .cpu_flush_i      (mem_dcache_flush),
     .cpu_invalidate_i (mem_dcache_invalidate), .cpu_writeback_i  (mem_dcache_writeback),
     .cpu_clean_all_i  (mem_dcache_clean_all), .cpu_clean_done_o (dcache_clean_done),
+    .cpu_mem_busy_i   (mem_pending_now_or_soon),
     .npu_req_i        (npu_coh_req_i), .npu_op_i         (npu_coh_op_i),
     .npu_lo_i         (npu_coh_lo_i), .npu_hi_i         (npu_coh_hi_i),
     .npu_ack_o        (npu_coh_ack_o), .npu_err_o        (npu_coh_err_o),

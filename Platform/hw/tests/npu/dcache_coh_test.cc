@@ -71,13 +71,30 @@ class Bench {
     return r;
   }
 
-  // ---- CPU side. kind: 'r' load, 'w' store, 'c' cbo.clean, 'f' cbo.flush.
-  // Address/data/mask are held until the response; a CBO request stays high
-  // two more cycles, as lsu.v/mmu.v hold it. raise_npu: request an NPU
-  // clean walk on the response cycle, so it starts while the CBO is held.
+  // ---- CPU side, timed like MEM.v/lsu.v. kind: 'r' load, 'w' store,
+  // 'c' cbo.clean, 'f' cbo.flush. EX dispatches the access at cycle 0 and MEM
+  // is busy from then on. The request reaches the cache `delay` cycles later:
+  // 1 on the fast path, more on the slow path (CBOs, misaligned accesses).
+  // Address/data/mask are held until the response. MEM stays busy through
+  // the response cycle, one more cycle on the slow path. A CBO request stays
+  // high two cycles after its response, as lsu.v/mmu.v hold it.
+  // npu_at >= 0: the NPU's clean request rises that many cycles after the
+  // dispatch, i.e. START right behind this access. raise_on_response: it
+  // rises on the response cycle instead (a CBO still held).
   std::optional<uint32_t> CpuAccess(char kind, uint32_t addr, uint32_t data = 0,
-                                    uint8_t mask = 0xf, bool raise_npu = false) {
+                                    uint8_t mask = 0xf, bool raise_on_response = false,
+                                    int npu_at = -1, int delay = -1) {
     const bool cbo = kind == 'c' || kind == 'f';
+    if (delay < 0) delay = cbo ? 2 : 1;
+    const bool slow = cbo || delay > 1;
+    if (npu_walk_running) ++replays_seen;
+    awaiting_response = true;
+    dut.cpu_mem_busy = 1;
+    int c = 0;
+    for (; c < delay; ++c) {
+      if (npu_at == c) NpuRequest(0, 0, 0, 0);
+      Tick();
+    }
     dut.cpu_addr = addr;
     dut.cpu_wdata = data;
     dut.cpu_mask = kind == 'r' ? 0xf : kind == 'w' ? mask : 0;
@@ -85,11 +102,10 @@ class Bench {
     dut.cpu_wr = kind == 'w';
     dut.cpu_writeback = kind == 'c';
     dut.cpu_flush = kind == 'f';
-    if (npu_walk_running) ++replays_seen;
-    awaiting_response = true;
     std::optional<uint32_t> result;
-    for (long waited = 0;; ++waited) {
+    for (long waited = 0;; ++waited, ++c) {
       Require(waited < 200000, "CPU access never completed");
+      if (npu_at == c) NpuRequest(0, 0, 0, 0);
       const auto r = Tick();
       dut.cpu_rd = dut.cpu_wr = 0;  // Load/store requests are single pulses.
       if (r.valid) {
@@ -98,9 +114,10 @@ class Bench {
         break;
       }
     }
+    if (cbo && raise_on_response) NpuRequest(0, 0, 0, 0);
+    if (slow) Tick();  // lsu.v reports completion a cycle after the cache.
+    dut.cpu_mem_busy = 0;
     if (cbo) {
-      if (raise_npu) NpuRequest(0, 0, 0, 0);
-      Tick();
       Tick();
       dut.cpu_writeback = dut.cpu_flush = 0;
       Tick();  // lsu.v drops the request for at least a cycle between CBOs.
@@ -235,7 +252,7 @@ class Bench {
       for (uint32_t i = 0; i < kSize; ++i) {
         const uint32_t a = kBase + i;
         if (npu_op == 0 || InY(a, npu_lo, npu_hi))
-          Require(ddr[i] == ref[i], npu_op == 0 ? "clean walk left a dirty line"
+          Require(ddr[i] == ref[i], npu_op == 0 ? "clean walk missed a store issued before START"
                                                 : "Y-range walk lost a dirty line");
       }
       npu_walk_running = false;
@@ -309,6 +326,24 @@ int main() {
     if (job % 6 == 5) bench.CpuFence();
   }
 
+  // Directed: START right behind a store. Program order puts the store
+  // before the clean, so DDR must hold it when the clean is acknowledged,
+  // whichever path the store takes (fast: 1 cycle to the cache, slow: more).
+  std::fill(bench.y_line.begin(), bench.y_line.end(), false);
+  int races = 0;
+  for (int delay = 1; delay <= 4; ++delay) {
+    for (int npu_at = 1; npu_at <= 4; ++npu_at) {
+      for (int rep = 0; rep < 3; ++rep) {
+        const uint32_t addr = bench.RandomAddress(false);
+        const uint32_t data = bench.rng();
+        for (int b = 0; b < 4; ++b) bench.ref[addr - kBase + b] = uint8_t(data >> (8 * b));
+        bench.CpuAccess('w', addr, data, 0xf, false, npu_at, delay);
+        while (!bench.npu_acked) bench.Tick();
+        ++races;
+      }
+    }
+  }
+
   // Directed: an NPU walk starts while a completed CBO request is still
   // held. The held request must not be served again after the walk.
   std::fill(bench.y_line.begin(), bench.y_line.end(), false);
@@ -334,6 +369,7 @@ int main() {
   std::cout << "B PASS D-cache coherence: " << bench.loads << " loads, " << bench.stores
             << " stores, " << bench.cbos << " CBOs, " << bench.walks[0] << " clean walks, "
             << bench.walks[1] << " Y invalidate walks, " << bench.replays_seen
-            << " CPU requests issued during a walk, " << bench.cycle << " cycles\n";
+            << " CPU requests issued during a walk, " << races
+            << " store-then-START races, " << bench.cycle << " cycles\n";
   Require(bench.replays_seen > 0, "no CPU request met an NPU walk");
 }
