@@ -11,13 +11,15 @@ module npu_gemm (
     input  wire x_valid, x_slot,
     input  wire [2:0] x_row,
     input  wire [10:0] x_k,
-    input  wire [7:0] x_data,
+    input  wire [31:0] x_data,   // x_cnt bytes for k = x_k, x_k+1, ... (lane 0 first)
+    input  wire [2:0] x_cnt,
     output wire x_ready,
 
     input  wire w_valid, w_slot,
     input  wire [5:0] w_col,
     input  wire [10:0] w_k,
-    input  wire [7:0] w_data,
+    input  wire [31:0] w_data,
+    input  wire [2:0] w_cnt,
     output wire w_ready,
 
     input  wire q_valid, q_slot,
@@ -75,28 +77,47 @@ module npu_gemm (
 
     // Bank by PE row/column, put both slots in each dual-port RAM.
     // Read and write addresses use separate ports; active slots are immutable.
-    genvar r, c;
+    // Each bank is split into 4 byte lanes (lane = k mod 4) so up to 4
+    // consecutive k can be written in one cycle at any alignment: lane L
+    // takes byte (L - k0) mod 4 of the write, at word k0/4 or k0/4 + 1.
+    genvar r, c, l;
+    reg [1:0] read_lane;
+    always @(posedge clk) if (issue) read_lane <= issue_k[1:0];
     generate
     for (r = 0; r < ROWS; r = r + 1) begin : gen_x_bank
-        (* ram_style = "block" *) reg [7:0] mem [0:4095];
-        reg [7:0] read_data;
-        assign x_read[r] = read_data;
-        always @(posedge clk) begin
-            if (x_valid && x_ready && x_row == r)
-                mem[{x_slot, x_k}] <= x_data;
-            if (issue)
-                read_data <= mem[{active_x_slot, issue_k[10:0]}];
+        wire [7:0] lane_data [0:3];
+        assign x_read[r] = lane_data[read_lane];
+        for (l = 0; l < 4; l = l + 1) begin : gen_lane
+            localparam [1:0] LANE = l;
+            (* ram_style = "block" *) reg [7:0] mem [0:1023];
+            reg [7:0] read_data;
+            wire [1:0] off = LANE - x_k[1:0];
+            wire [10:0] at = x_k + {9'b0, off};
+            assign lane_data[l] = read_data;
+            always @(posedge clk) begin
+                if (x_valid && x_ready && x_row == r && {1'b0, off} < x_cnt)
+                    mem[{x_slot, at[10:2]}] <= x_data[8 * off +: 8];
+                if (issue)
+                    read_data <= mem[{active_x_slot, issue_k[10:2]}];
+            end
         end
     end
     for (c = 0; c < COLS; c = c + 1) begin : gen_w_bank
-        (* ram_style = "block" *) reg [7:0] mem [0:16383];
-        reg [7:0] read_data;
-        assign w_read[c] = read_data;
-        always @(posedge clk) begin
-            if (w_valid && w_ready && w_col[3:0] == c)
-                mem[{w_slot, w_col[5:4], w_k}] <= w_data;
-            if (issue)
-                read_data <= mem[{active_w_slot, active_group, issue_k[10:0]}];
+        wire [7:0] lane_data [0:3];
+        assign w_read[c] = lane_data[read_lane];
+        for (l = 0; l < 4; l = l + 1) begin : gen_lane
+            localparam [1:0] LANE = l;
+            (* ram_style = "block" *) reg [7:0] mem [0:4095];
+            reg [7:0] read_data;
+            wire [1:0] off = LANE - w_k[1:0];
+            wire [10:0] at = w_k + {9'b0, off};
+            assign lane_data[l] = read_data;
+            always @(posedge clk) begin
+                if (w_valid && w_ready && w_col[3:0] == c && {1'b0, off} < w_cnt)
+                    mem[{w_slot, w_col[5:4], at[10:2]}] <= w_data[8 * off +: 8];
+                if (issue)
+                    read_data <= mem[{active_w_slot, active_group, issue_k[10:2]}];
+            end
         end
     end
     endgenerate

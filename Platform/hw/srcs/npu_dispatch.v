@@ -144,6 +144,9 @@ module npu_dispatch (
     wire rd_cmd_ready, rd_out_valid, rd_out_last, rd_quiet, rd_error;
     wire [7:0] rd_byte;
     wire [31:0] rd_word;
+    wire [2:0] rd_cnt;    // bytes in this handshake (multi-byte mode)
+    wire [31:0] rd_pack;
+    wire rd_multi;
     reg rd_cmd_valid, rd_cmd_word, rd_out_ready;
     reg [31:0] rd_cmd_addr;
     reg [15:0] rd_cmd_len;
@@ -154,6 +157,7 @@ module npu_dispatch (
         .cmd_len(rd_cmd_len), .cmd_word(rd_cmd_word),
         .out_valid(rd_out_valid), .out_ready(rd_out_ready), .out_byte(rd_byte),
         .out_word(rd_word), .out_last(rd_out_last),
+        .out_multi(rd_multi), .out_cnt(rd_cnt), .out_pack(rd_pack),
         .quiet(rd_quiet), .error(rd_error),
         .araddr(araddr), .arlen(arlen), .arvalid(arvalid), .arready(arready),
         .rdata(rdata), .rresp(rresp), .rvalid(rvalid), .rlast(rlast), .rready(rready)
@@ -272,6 +276,10 @@ module npu_dispatch (
         endcase
     end
     wire s_fire = sink_on && rd_out_valid && rd_out_ready;
+    // X rows and untransposed W rows go to one bank at consecutive k: take
+    // up to 4 bytes per cycle.  Transposed W spreads a span over the column
+    // banks and stays at one byte per cycle.
+    assign rd_multi = sink_on && (s_type == TAG_X || (s_type == TAG_W && !transposed_w));
 
     // ------------------------------------------------------------ compute
     localparam [1:0] C_WAIT = 2'd0, C_TILE = 2'd1, C_RES = 2'd2, C_DONE = 2'd3;
@@ -302,11 +310,12 @@ module npu_dispatch (
     npu_gemm engine (
         .clk(clk), .rst_n(rst_n),
         .x_valid(s_fire && s_type == TAG_X), .x_slot(s_slot),
-        .x_row(s_row[2:0]), .x_k(s_idx[10:0]), .x_data(rd_byte), .x_ready(x_ready),
+        .x_row(s_row[2:0]), .x_k(s_idx[10:0]), .x_data(rd_pack), .x_cnt(rd_cnt),
+        .x_ready(x_ready),
         .w_valid(s_fire && s_type == TAG_W), .w_slot(s_slot),
         .w_col(transposed_w ? s_idx[5:0] : s_row[5:0]),
         .w_k(transposed_w ? s_row[10:0] : s_idx[10:0]),
-        .w_data(rd_byte), .w_ready(w_ready),
+        .w_data(rd_pack), .w_cnt(rd_cnt), .w_ready(w_ready),
         .q_valid(sink_on && s_type == TAG_Q && rd_out_valid && q_word == 2 && q_good),
         .q_slot(s_slot), .q_col(q_col), .q_bias(q_bias), .q_mult(q_mult),
         .q_shift(rd_word), .q_ready(q_ready),
@@ -420,7 +429,7 @@ module npu_dispatch (
 
             // ---------------- sink
             if (s_fire) begin
-                s_idx <= rd_out_last ? 12'd0 : s_idx + 12'd1;
+                s_idx <= rd_out_last ? 12'd0 : s_idx + {9'b0, rd_cnt};
                 if (s_type == TAG_Q) begin
                     case (q_word)
                         2'd0: begin q_bias <= rd_word; q_word <= 2'd1; end

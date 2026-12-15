@@ -32,7 +32,7 @@ struct FastBinary {
   bool ok;
   int8_t kind;
   int8_t mode1, mode2;  // how each input is indexed (see .cc)
-  int8_t row_const;     // -1: none, 0/1: that input is constant along a row
+  int8_t row_const;     // -1: none, 0/1: that input is constant along a row, 2: full table
   int32_t rows, cols;
   ArithmeticParams p;
   int32_t* sc1;   // [256] rescaled input1 (ADD/SUB/SQDIFF computed path)

@@ -545,6 +545,137 @@ static int FuseLayerNorms() {
   return fused;
 }
 
+// ---------------------------------------------------------------------------
+// ADD -> AAML_LAYERNORM fusion: when the LayerNorm input x = ADD(a, b) is used
+// only by the LayerNorm, the op takes a and b instead (inputs 0 and 11) plus a
+// carrier with x's quantization (input 12) and computes x row by row.  a must
+// have x's shape; b may have x's shape or be one row broadcast to every row.
+// ---------------------------------------------------------------------------
+static int FuseAddIntoLayerNorm() {
+  RebuildLive();
+  std::set<int> graph_out(G->outputs.begin(), G->outputs.end());
+  int n = 0;
+  for (auto& kv : insert_before) {
+    for (auto& opp : kv.second) {
+      OperatorT& ln = *opp;
+      if (ln.opcode_index != ln_opcode || ln.inputs.size() != 11) continue;
+      const int x = ln.inputs[0];
+      const int add = LiveProducer(x);
+      if (add < 0 || Code(add) != BuiltinOperator_ADD || !ActNone(add)) continue;
+      if (graph_out.count(x) || live_cons[x].size() != 1) continue;  // only the LN (-1)
+      int a = G->operators[add]->inputs[0], b = G->operators[add]->inputs[1];
+      if (!Int8(a) || !Int8(b) || !Int8(x)) continue;
+      const int cols = T(x)->shape.back();
+      auto elems = [](int t) { int e = 1; for (int d : T(t)->shape) e *= d; return e; };
+      auto full = [&](int t) { return T(t)->shape == T(x)->shape; };
+      auto rowvec = [&](int t) { return T(t)->shape.back() == cols && elems(t) == cols; };
+      bool swap = false;
+      if (!full(a)) { if (!full(b)) continue; swap = true; }
+      const int fa = swap ? b : a, fb = swap ? a : b;
+      if (!(full(fb) || rowvec(fb))) continue;
+      // Keep ADD's operand order (a, b): the kernel indexes the table [a][b].
+      ln.inputs[0] = fa;
+      ln.inputs.push_back(fb);
+      ln.inputs.push_back(AddTensor(T(x)->name + "/q", TensorType_INT8, {1}, {0}, x));
+      ln.inputs.push_back(AddTensor(T(x)->name + "/swap", TensorType_INT8, {1}, {swap ? 1 : 0}, x));
+      removed.insert(add);
+      ++n;
+      RebuildLive();
+    }
+  }
+  return n;
+}
+
+// ---------------------------------------------------------------------------
+// MUL -> SOFTMAX fusion: the attention scale y = MUL(x, c) with a constant
+// scalar c, read only by SOFTMAX, becomes a 256-entry int8 table y = T[x]
+// (computed with the reference MUL arithmetic) passed as SOFTMAX input 1 with
+// y's quantization; the softmax kernel (tflm_patches/.../softmax.cc) looks
+// values up instead of reading a separate MUL output.
+// ---------------------------------------------------------------------------
+static int FuseMulIntoSoftmax() {
+  RebuildLive();
+  std::set<int> graph_out(G->outputs.begin(), G->outputs.end());
+  int n = 0;
+  for (size_t i = 0; i < G->operators.size(); ++i) {
+    if (removed.count((int)i) || Code((int)i) != BuiltinOperator_SOFTMAX) continue;
+    OperatorT& sm = *G->operators[i];
+    if (sm.inputs.size() != 1) continue;
+    const int y = sm.inputs[0];
+    const int mul = LiveProducer(y);
+    if (mul < 0 || Code(mul) != BuiltinOperator_MUL || !ActNone(mul)) continue;
+    if (graph_out.count(y) || live_cons[y].size() != 1 || !Int8(y)) continue;
+    const OperatorT& M = *G->operators[mul];
+    int vi = -1;
+    for (int k = 0; k < 2; ++k) {
+      const int c = M.inputs[1 - k];
+      if (IsConst(c) && Data(c).size() == 1 && Int8(c) && Int8(M.inputs[k]) &&
+          T(M.inputs[k])->shape == T(y)->shape)
+        vi = k;
+    }
+    if (vi < 0) continue;
+    const int x = M.inputs[vi];
+    const int8_t cv = (int8_t)Data(M.inputs[1 - vi])[0];
+    std::vector<uint8_t> lut(256);
+    for (int v = -128; v < 128; ++v)
+      lut[v + 128] = (uint8_t)EvalBinary(mul, vi == 0 ? (int8_t)v : cv, vi == 0 ? cv : (int8_t)v);
+    sm.inputs = {x, AddTensor(T(y)->name + "/lut", TensorType_INT8, {256}, lut, y)};
+    removed.insert(mul);
+    ++n;
+    RebuildLive();
+  }
+  return n;
+}
+
+// ---------------------------------------------------------------------------
+// RESHAPE folding: a RESHAPE next to a TRANSPOSE with perm (0,2,1,3) only
+// changes the tensor's dims, not its bytes.  The transpose kernel
+// (tflm_patches/.../transpose.cc) takes its 4D view from whichever side is
+// 4D, so
+//   RESHAPE(a -> b) -> TRANSPOSE(b)   becomes TRANSPOSE(a), and
+//   TRANSPOSE(-> a) -> RESHAPE(a -> b) becomes TRANSPOSE(-> b),
+// which removes one full copy of the tensor per RESHAPE.
+// ---------------------------------------------------------------------------
+static bool IsSwap12(int op) {
+  if (op < 0 || Code(op) != BuiltinOperator_TRANSPOSE) return false;
+  int p = G->operators[op]->inputs[1];
+  if (!IsConst(p) || Data(p).size() != 16) return false;
+  int32_t v[4];
+  memcpy(v, Data(p).data(), 16);
+  return v[0] == 0 && v[1] == 2 && v[2] == 1 && v[3] == 3;
+}
+static int FoldReshapes() {
+  std::set<int> io(G->outputs.begin(), G->outputs.end());
+  io.insert(G->inputs.begin(), G->inputs.end());
+  int n = 0;
+  RebuildLive();
+  for (size_t i = 0; i < G->operators.size(); ++i) {
+    if (removed.count((int)i) || Code((int)i) != BuiltinOperator_RESHAPE) continue;
+    OperatorT& r = *G->operators[i];
+    const int a = r.inputs[0], b = r.outputs[0];
+    if (!Int8(a) || !Int8(b) || Scale(a) != Scale(b) || Zp(a) != Zp(b)) continue;
+    if (io.count(a) || io.count(b)) continue;
+    // RESHAPE(a -> b) -> TRANSPOSE(b)
+    if (live_cons[b].size() == 1 && IsSwap12(live_cons[b][0]) && T(b)->shape.size() == 4) {
+      G->operators[live_cons[b][0]]->inputs[0] = a;
+      removed.insert((int)i);
+      ++n;
+      RebuildLive();
+      continue;
+    }
+    // TRANSPOSE(-> a) -> RESHAPE(a -> b)
+    const int t = LiveProducer(a);
+    if (IsSwap12(t) && live_cons[a].size() == 1 && T(a)->shape.size() == 4) {
+      G->operators[t]->outputs[0] = b;
+      producer[b] = t;
+      removed.insert((int)i);
+      ++n;
+      RebuildLive();
+    }
+  }
+  return n;
+}
+
 // Drop tensors no operator uses (TFLM would still reserve arena for them) and
 // buffers no tensor uses (the removed Q/K weights), then renumber.
 static void Compact() {
@@ -588,12 +719,16 @@ static void Compact() {
 
 int main(int argc, char** argv) {
   CHECK(argc >= 3, "usage: rewrite_model in.tflite out.tflite [--no-const-attn] [--no-cls]");
-  bool do_const = true, do_cls = true, do_ident = true, do_ln = true;
+  bool do_const = true, do_cls = true, do_ident = true, do_ln = true, do_reshape = true,
+       do_addln = true, do_smxmul = true;
   for (int i = 3; i < argc; ++i) {
     if (!strcmp(argv[i], "--no-const-attn")) do_const = false;
     else if (!strcmp(argv[i], "--no-cls")) do_cls = false;
     else if (!strcmp(argv[i], "--no-identity")) do_ident = false;
     else if (!strcmp(argv[i], "--no-layernorm")) do_ln = false;
+    else if (!strcmp(argv[i], "--no-reshape-fold")) do_reshape = false;
+    else if (!strcmp(argv[i], "--no-add-ln")) do_addln = false;
+    else if (!strcmp(argv[i], "--no-softmax-mul")) do_smxmul = false;
   }
   std::ifstream f(argv[1], std::ios::binary);
   std::vector<char> buf((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
@@ -616,6 +751,9 @@ int main(int argc, char** argv) {
   if (do_cls) RewriteClsTail(blocks.back());
   if (do_ident) printf("identity / dead ops removed: %d\n", RemoveIdentityOps());
   if (do_ln) printf("layernorms fused: %d\n", FuseLayerNorms());
+  if (do_ln && do_addln) printf("ADDs fused into layernorms: %d\n", FuseAddIntoLayerNorm());
+  if (do_smxmul) printf("MULs fused into softmax: %d\n", FuseMulIntoSoftmax());
+  if (do_reshape) printf("reshapes folded into transposes: %d\n", FoldReshapes());
 
   // Emit the new operator list.
   std::vector<std::unique_ptr<OperatorT>> ops;

@@ -45,6 +45,7 @@ class Bench {
       }
       for (int k = 0; k < f.k; ++k) {
         dut.w_valid = 1;
+        dut.w_cnt = 1;
         dut.w_k = k;
         dut.w_data = f.w[(base + col) * f.k + k];
         Tick();
@@ -63,6 +64,7 @@ class Bench {
     for (int row = 0; row < std::min(8, f.m - base); ++row) {
       dut.x_row = row;
       dut.x_valid = 1;
+      dut.x_cnt = 1;
       for (int k = 0; k < f.k; ++k) {
         dut.x_k = k;
         dut.x_data = f.x[(base + row) * f.k + k];
@@ -187,6 +189,7 @@ int main(int argc, char** argv) {
     auto& d = sim.dut;
     if (cycle < next.m * next.k) {
       d.x_valid = d.w_valid = d.q_valid = 1;
+      d.x_cnt = d.w_cnt = 1;
       d.x_slot = d.w_slot = d.q_slot = 1;
       d.x_row = d.w_col = cycle / next.k;
       d.x_k = d.w_k = cycle % next.k;
