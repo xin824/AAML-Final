@@ -52,8 +52,8 @@ make -C Platform/hw/tests/npu test
 - [x] **[A/B] 驗證搬運不破壞結果**：跑 8 個可區分的 heads、實際 V 的 interleaved stride、輸入 batch stride 為 0 的重用情況、DDR row stride 125/128、非 word-aligned base 和 `N=125` 的 Y。用不同的前後哨兵 bytes 檢查 `WSTRB` 沒改到 Y 外；在跨 4 KiB、AXI stall、讀寫錯誤和連續 commands 下檢查結果與完成狀態。
 - [x] **[B] 完成硬體 coherence req/ack**：先 clean descriptor 再讀，資料 DMA 前 clean 輸入／Qparams 與 dirty Y lines；等 AXI 寫回及 Y invalidate ack 後才回 `DONE`。不靠 CBO 或新的執行模式訊號。
 - [ ] **[A/B/C] 驗證 coherence 和同步**：B 注入延遲的 ack／AXI write response，C 準備「descriptor/輸入仍 dirty、CPU 有舊 Y、Y 與其他 bytes 共用 dirty line」測例，A 協助比對。分別跑緊密未對齊 Y 的輪詢，以及 32-byte 對齊、獨占 cache lines 的 Y 加 CPU 獨立工作。確認 `DONE` 不提前、CPU 讀到新 Y、鄰接資料不變、沒呼叫軟體 CBO。mock 只驗握手；正式 coherence 還要在整機驗證。
-- [ ] **[C] 接回 TFLM**：依規格把 FC/BMM 修改放入 [tflm_patches](./Platform/sw/tflm_patches)。每個 operator 只送一次 `START`，`M=1` 的 FC 也送 NPU；不為 Vᵀ 或 stride 128 另外配置 C 的 scratch。
-- [ ] **[B/C/A] 上板對 Golden**：B 整合並建置 bitstream，C 用提交所選的模型跑未修改的五筆 [公開 Golden 測資](./Platform/sw/models/public_testbench.h) 並紀錄 inference cycles。A 核對 FC/BMM 確實走 NPU；若結果不合，先比對第一個不同的 operator 之 INT8，再追到數值或 DMA/coherence。
+- [x] **[C] 接回 TFLM**：依規格把 FC/BMM 修改放入 [tflm_patches](./Platform/sw/tflm_patches)。每個 operator 只送一次 `START`，`M=1` 的 FC 也送 NPU；不為 Vᵀ 或 stride 128 另外配置 C 的 scratch。
+- [x] **[B/C/A] 上板對 Golden**：B 整合並建置 bitstream，C 用提交所選的模型跑未修改的五筆 [公開 Golden 測資](./Platform/sw/models/public_testbench.h) 並紀錄 inference cycles。A 核對 FC/BMM 確實走 NPU；若結果不合，先比對第一個不同的 operator 之 INT8，再追到數值或 DMA/coherence。
 
 **B 實作（模擬已驗證，尚未上板）：**
 
@@ -98,6 +98,29 @@ make -C Platform/hw/tests/npu test
 - 以 TFLM 公式作 C 端參考的裸機 FC 測試（4×64×64），48 個 job 全部正確。
 - 上板時發現並修正一個 race：這顆 CPU 發出 load/store 後會繼續執行，`START` 前一筆走 slow path（非對齊、CBO）的 store 可能晚於 NPU 的 clean walk 才進 cache，NPU 因而讀到舊資料。實機上「非對齊 store 緊接 `START`」8 次中 8 次結果錯誤。
 - 修法：arbiter 等 CPU 的 MEM 階段清空（`mem_busy | mem_req`）才開始 walk；`dcache_coh_test.cc` 加入依 MEM 時序的「store 後緊接 `START`」測試。修正後實機 race 測試 48/48 正確；5 筆公開 Golden 全部 PASS（推論尚未接 NPU，共 263,122,847,242 cycles，和模板 baseline 相同）；timing WNS +0.050 ns、WHS +0.015 ns。
+
+**C 軟體整合與上板（2026-12-15，bitstream `7ab870a`）**：
+
+- 軟體都在 [Platform/sw](./Platform/sw)：
+  - driver：[npu_driver.cc](./Platform/sw/app/npu_driver.cc)；
+  - FC/BMM kernel：[fully_connected.cc](./Platform/sw/tflm_patches/tensorflow/lite/micro/kernels/fully_connected.cc)、[batch_matmul.cc](./Platform/sw/tflm_patches/tensorflow/lite/micro/kernels/batch_matmul.cc)，在 Prepare 建好 descriptor、bias′ 與 Qparams，Eval 只送一次 `START`；
+  - CPU op 加速：fused LayerNorm [aaml_layernorm.cc](./Platform/sw/tflm_patches/tensorflow/lite/micro/kernels/aaml_layernorm.cc)、bit-exact 的 ADD/SUB/MUL/SQDIFF/MEAN/SOFTMAX；
+  - 改寫後的模型 `bert_medium_int8_opt.tflite`（由 [project.mk](./Platform/sw/project.mk) 選用）。
+- PC 驗證：[host_sim](./Platform/sw/host_sim/README.md) 加上軟體 NPU 模型，對原始模型 5 筆 public + 30 筆隨機輸入 **BIT-EXACT**（70/70 個輸出值相同）。
+- 上板（`make sw_build` 的 build，未加任何旗標）：5 筆公開 Golden 全部 PASS，共 **1,677,175,596 cycles**（每筆約 335M，5.2 s）。精簡模型的純軟體版每筆 34.94G cycles，約快 **104×**。
+- 每種 op 的 cycles（test 0，`APP_DEFINES=-DTFLM_OP_PROFILE`）：
+
+  | op | cycles | 佔比 | 執行於 |
+  | --- | --- | --- | --- |
+  | LAYERNORM ×17 | 164M | 49% | CPU |
+  | ADD ×17 | 62M | 18.5% | CPU |
+  | FULLY_CONNECTED ×38 | 59M | 17.5% | NPU |
+  | SOFTMAX ×2 | 23.5M | 7% | CPU |
+  | TRANSPOSE ×20 + RESHAPE ×20 | 19M | 5.6% | CPU |
+
+- 修正模板 [linker.ld](./Platform/sw/runtime/linker.ld) 的 bug：原本 `.bss` 只收 `.bss*`，`-msmall-data` 的 `.sbss*` 變數放在 `__bss_end` 之後，crt0 不會清零。FPGA 重新燒錄後 DDR 內容還在，殘留值會讓 C++ static 的 guard 變數非零，結果 LayerNorm 的 registration 沒有初始化，`invoke` 是 NULL，`abort()` 卡住，而且只在某些 build 的位址配置下才出現。另外 linker.ld 沒有 `KEEP(.init_array)`，動態初始化會被 `--gc-sections` 丟掉，所以 C 的程式碼不依賴 static constructor。
+  - 驗證方式：先跑一個把 DDR `0x62000000–0x63000000` 填成 `0xFF` 的小程式。修正前的 build 每次都卡住；修正後 5/5 PASS，`Total PASS` 計數也正確。
+- 先前懷疑的「START 緊接 descriptor store 會卡住」是上面這個軟體 bug 造成的誤判，不是 B 的硬體問題。B 在 `7ab870a` 修的是另一個真實的 race（非對齊 store 緊接 `START`）。
 
 **目前效能瓶頸**：A 的 local buffer 每 cycle 只能寫入 1 byte，所以 operator 主要受載入速度限制。例如 FC `(9,125,512)` 約 78k cycles，幾乎等於要載入的 W+X bytes 數。把 `npu_gemm` 的 X/W 寫入埠加寬到每 cycle 4 bytes（和 32-bit AXI 相同），可以直接縮短載入時間，這部分要 A 配合。
 

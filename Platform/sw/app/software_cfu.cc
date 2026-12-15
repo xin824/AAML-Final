@@ -1,5 +1,8 @@
 #include "software_cfu.h"
 
+#include "npu_driver.h"
+#include "npu_sw_model.h"
+
 uint32_t software_cfu_raw(uint32_t funct3, uint32_t funct7, CfuWord rs1,
                           CfuWord rs2) {
   switch (funct3) {
@@ -16,6 +19,8 @@ uint32_t software_cfu_raw(uint32_t funct3, uint32_t funct7, CfuWord rs1,
       }
       *reinterpret_cast<volatile uint32_t*>(rs1) = (uint32_t)rs2;
       return 0;
+    case NPU_FUNCT3:
+      return npu_sw_model_op(funct7, rs1, rs2);
     default:
       return 0;
   }

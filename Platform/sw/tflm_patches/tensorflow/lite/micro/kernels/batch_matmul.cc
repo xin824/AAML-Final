@@ -27,6 +27,7 @@ limitations under the License.
 #include "tensorflow/lite/kernels/kernel_util.h"
 #include "tensorflow/lite/micro/kernels/kernel_util.h"
 #include "tensorflow/lite/micro/micro_log.h"
+#include "npu_driver.h"
 
 namespace tflite {
 namespace {
@@ -60,6 +61,10 @@ struct OpData {
   bool rhs_is_transposed;
   bool lhs_is_constant_tensor;
   bool rhs_is_constant_tensor;
+
+  // [AAML C] NPU path: one descriptor for the whole operator (all heads).
+  bool use_npu;
+  NpuDesc* npu_desc;
 };
 
 struct OpContext {
@@ -289,6 +294,69 @@ void* BatchMatMulInit(TfLiteContext* context, const char* buffer,
   return micro_context->AllocatePersistentBuffer(sizeof(OpData));
 }
 
+// [AAML C] Maps Y[a][c] = sum_k (L[a][k] - zl) * (R[k][c] - zr) onto one
+// DESIGN.md descriptor: X = L (M=A, K=B), W = R (N=C), heads = batch_count.
+//   adj_y = 1: R is stored [C][B] = [N][K] -> flag 0
+//   adj_y = 0: R is stored [B][C] = [K][N] -> NPU_FLAG_W_KN (no CPU transpose)
+// Unsupported shapes keep the CPU reference path.
+TfLiteStatus PrepareNpu(TfLiteContext* context,
+                        const PrepareOpContext& op_context,
+                        const RuntimeShape& lhs_shape,
+                        const RuntimeShape& rhs_shape, int rank) {
+  OpData* op_data = op_context.op_data;
+  op_data->use_npu = false;
+  op_data->npu_desc = nullptr;
+  const TfLiteTensor* lhs = op_context.lhs;
+  if (!npu_enabled() || lhs->type != kTfLiteInt8 ||
+      op_context.params->adj_x || op_data->quantization == nullptr) {
+    return kTfLiteOk;
+  }
+  const bool adj_y = op_context.params->adj_y;
+  const int a = lhs_shape.Dims(rank - 2);
+  const int kdim = lhs_shape.Dims(rank - 1);
+  const int c = adj_y ? rhs_shape.Dims(rank - 2) : rhs_shape.Dims(rank - 1);
+
+  // Batch dims must be identical, or all ones on one side (re-use).
+  int lb = 1, rb = 1;
+  bool same = true;
+  for (int i = 0; i < rank - 2; ++i) {
+    lb *= lhs_shape.Dims(i);
+    rb *= rhs_shape.Dims(i);
+    same = same && lhs_shape.Dims(i) == rhs_shape.Dims(i);
+  }
+  if (!same && lb != 1 && rb != 1) return kTfLiteOk;
+  const int batch = std::max(lb, rb);
+
+  auto* q = static_cast<NpuQparam*>(
+      context->AllocatePersistentBuffer(context, sizeof(NpuQparam)));
+  op_data->npu_desc = static_cast<NpuDesc*>(
+      context->AllocatePersistentBuffer(context, sizeof(NpuDesc)));
+  TF_LITE_ENSURE(context, q != nullptr && op_data->npu_desc != nullptr);
+  q->bias = 0;
+  q->mult = op_data->quantization->output_multiplier;
+  q->shift = op_data->quantization->output_shift;
+
+  NpuGemmParams p = {};
+  p.flags = adj_y ? 0u : NPU_FLAG_W_KN;
+  p.m = a;
+  p.n = c;
+  p.k = kdim;
+  p.batch = batch;
+  p.x_row_stride = kdim;
+  p.w_row_stride = adj_y ? kdim : c;
+  p.y_row_stride = c;
+  p.x_batch_stride = lb == 1 ? 0 : a * kdim;
+  p.w_batch_stride = rb == 1 ? 0 : kdim * c;
+  p.y_batch_stride = a * c;
+  p.x_offset = -op_data->quantization->lhs_zero_point;
+  p.w_offset = -op_data->quantization->rhs_zero_point;
+  p.y_zero_point = op_data->quantization->output_zero_point;
+  p.clamp_min = op_data->quantization->output_activation_min;
+  p.clamp_max = op_data->quantization->output_activation_max;
+  op_data->use_npu = npu_desc_build(op_data->npu_desc, &p, nullptr, q) == 0;
+  return kTfLiteOk;
+}
+
 TfLiteStatus BatchMatMulPrepare(TfLiteContext* context, TfLiteNode* node) {
   TF_LITE_ENSURE_EQ(context, NumInputs(node), 2);
   TF_LITE_ENSURE_EQ(context, NumOutputs(node), 1);
@@ -367,6 +435,10 @@ TfLiteStatus BatchMatMulPrepare(TfLiteContext* context, TfLiteNode* node) {
       RuntimeShape::ExtendedShape(output_rank, GetTensorShape(lhs_data));
   const RuntimeShape extended_rhs_shape =
       RuntimeShape::ExtendedShape(output_rank, GetTensorShape(rhs_data));
+
+  TF_LITE_ENSURE_OK(context,
+                    PrepareNpu(context, op_context, extended_lhs_shape,
+                               extended_rhs_shape, output_rank));
 
   // Ensure any batch dimensions obey broacasting rules.
   for (int i = 0; i < output_rank - 2; ++i) {
@@ -470,6 +542,15 @@ TfLiteStatus BatchMatMulEval(TfLiteContext* context, TfLiteNode* node) {
   const TfLiteEvalTensor* lhs = op_context.lhs;
   const TfLiteEvalTensor* rhs = op_context.rhs;
   TfLiteEvalTensor* output = op_context.output;
+  if (op_data->use_npu) {
+    // X, W and Y are used in place: no transpose, all heads in one START.
+    if (npu_run(op_data->npu_desc, tflite::micro::GetTensorData<int8_t>(lhs),
+                tflite::micro::GetTensorData<int8_t>(rhs),
+                tflite::micro::GetTensorData<int8_t>(output)) != 0) {
+      return kTfLiteError;
+    }
+    return kTfLiteOk;
+  }
   RuntimeShape orig_lhs_shape = tflite::micro::GetTensorShape(lhs);
   RuntimeShape orig_rhs_shape = tflite::micro::GetTensorShape(rhs);
 

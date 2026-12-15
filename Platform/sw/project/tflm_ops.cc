@@ -1,5 +1,10 @@
 #include "tflm_ops.h"
 
+namespace tflite {
+// [AAML member C] fused LayerNorm, see tflm_patches/.../aaml_layernorm.cc
+TfLiteRegistration* Register_AAML_LAYERNORM();
+}  // namespace tflite
+
 void tflm_register_project_ops(ProjectOpResolver* resolver) {
     resolver->AddAdd();
     resolver->AddBatchMatMul();
@@ -19,4 +24,5 @@ void tflm_register_project_ops(ProjectOpResolver* resolver) {
     resolver->AddTanh();
     resolver->AddTranspose();
     resolver->AddRelu();
+    resolver->AddCustom("AAML_LAYERNORM", tflite::Register_AAML_LAYERNORM());
 }

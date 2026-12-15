@@ -1,0 +1,193 @@
+/* Copyright 2021 The TensorFlow Authors. All Rights Reserved.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+
+#include "tensorflow/lite/micro/kernels/softmax.h"
+
+#include "tensorflow/lite/c/builtin_op_data.h"
+#include "tensorflow/lite/c/common.h"
+#include "tensorflow/lite/kernels/internal/common.h"
+#include "tensorflow/lite/kernels/internal/quantization_util.h"
+#include "tensorflow/lite/kernels/internal/reference/softmax.h"
+#include "tensorflow/lite/kernels/internal/tensor_ctypes.h"
+#include "tensorflow/lite/kernels/kernel_util.h"
+#include "tensorflow/lite/kernels/op_macros.h"
+#include "tensorflow/lite/micro/kernels/kernel_util.h"
+#include "tensorflow/lite/micro/micro_log.h"
+
+namespace tflite {
+namespace {
+
+void SoftmaxQuantized(const TfLiteEvalTensor* input, TfLiteEvalTensor* output,
+                      const SoftmaxParams& op_data) {
+  if (input->type == kTfLiteInt8) {
+    if (output->type == kTfLiteInt16) {
+      tflite::reference_ops::Softmax(
+          op_data, tflite::micro::GetTensorShape(input),
+          tflite::micro::GetTensorData<int8_t>(input),
+          tflite::micro::GetTensorShape(output),
+          tflite::micro::GetTensorData<int16_t>(output));
+    } else {
+      tflite::reference_ops::Softmax(
+          op_data, tflite::micro::GetTensorShape(input),
+          tflite::micro::GetTensorData<int8_t>(input),
+          tflite::micro::GetTensorShape(output),
+          tflite::micro::GetTensorData<int8_t>(output));
+    }
+  } else {
+    tflite::reference_ops::SoftmaxInt16(
+        op_data, tflite::micro::GetTensorShape(input),
+        tflite::micro::GetTensorData<int16_t>(input),
+        tflite::micro::GetTensorShape(output),
+        tflite::micro::GetTensorData<int16_t>(output));
+  }
+}
+
+TfLiteStatus SoftmaxEval(TfLiteContext* context, TfLiteNode* node) {
+  const TfLiteEvalTensor* input = tflite::micro::GetEvalInput(context, node, 0);
+  TfLiteEvalTensor* output = tflite::micro::GetEvalOutput(context, node, 0);
+
+  TFLITE_DCHECK(node->user_data != nullptr);
+  SoftmaxParams op_data = *static_cast<SoftmaxParams*>(node->user_data);
+
+  switch (input->type) {
+    case kTfLiteFloat32: {
+      tflite::reference_ops::Softmax(
+          op_data, tflite::micro::GetTensorShape(input),
+          tflite::micro::GetTensorData<float>(input),
+          tflite::micro::GetTensorShape(output),
+          tflite::micro::GetTensorData<float>(output));
+      return kTfLiteOk;
+    }
+    case kTfLiteInt8:
+    case kTfLiteInt16: {
+      SoftmaxQuantized(input, output, op_data);
+      return kTfLiteOk;
+    }
+    default:
+      MicroPrintf("Type %s (%d) not supported.", TfLiteTypeGetName(input->type),
+                  input->type);
+      return kTfLiteError;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// [AAML member C] int8 -> int8 softmax with exp() tables.
+// input_diff = x - max_in_row only takes the 256 values 0..-255, so
+// exp_on_negative_values() and its Rescale<12>() are tabulated in Prepare with
+// the same gemmlowp code as reference_ops::Softmax; the reciprocal and the
+// final rounding are unchanged.  Bit-exact with the reference.
+struct AamlSoftmaxData {
+  SoftmaxParams base;  // must stay first (SoftmaxPrepare uses it)
+  bool fast;
+  uint8_t valid[256];     // index k = -input_diff
+  int32_t exp0[256];      // exp_on_negative_values(...).raw()
+  int32_t exp_acc[256];   // Rescale<kAccumulationIntegerBits>(...).raw()
+};
+
+void* AamlSoftmaxInit(TfLiteContext* context, const char* buffer, size_t length) {
+  auto* d = static_cast<AamlSoftmaxData*>(
+      context->AllocatePersistentBuffer(context, sizeof(AamlSoftmaxData)));
+  if (d != nullptr) d->fast = false;
+  return d;
+}
+
+TfLiteStatus AamlSoftmaxPrepare(TfLiteContext* context, TfLiteNode* node) {
+  TF_LITE_ENSURE_OK(context, SoftmaxPrepare(context, node));
+  auto* d = static_cast<AamlSoftmaxData*>(node->user_data);
+  MicroContext* mc = GetMicroContext(context);
+  TfLiteTensor* input = mc->AllocateTempInputTensor(node, 0);
+  TfLiteTensor* output = mc->AllocateTempOutputTensor(node, 0);
+  TF_LITE_ENSURE(context, input != nullptr && output != nullptr);
+  d->fast = input->type == kTfLiteInt8 && output->type == kTfLiteInt8;
+  mc->DeallocateTempTfLiteTensor(input);
+  mc->DeallocateTempTfLiteTensor(output);
+  if (!d->fast) return kTfLiteOk;
+
+  static const int kScaledDiffIntegerBits = 5;
+  static const int kAccumulationIntegerBits = 12;
+  using FixedPointScaledDiff = gemmlowp::FixedPoint<int32_t, kScaledDiffIntegerBits>;
+  const SoftmaxParams& params = d->base;
+  for (int k = 0; k < 256; ++k) {
+    const int32_t input_diff = -k;
+    d->valid[k] = input_diff >= params.diff_min;
+    d->exp0[k] = 0;
+    d->exp_acc[k] = 0;
+    if (!d->valid[k]) continue;
+    const int32_t input_diff_rescaled = MultiplyByQuantizedMultiplierGreaterThanOne(
+        input_diff, params.input_multiplier, params.input_left_shift);
+    const FixedPointScaledDiff scaled_diff_f8 =
+        FixedPointScaledDiff::FromRaw(input_diff_rescaled);
+    const auto e = exp_on_negative_values(scaled_diff_f8);
+    d->exp0[k] = e.raw();
+    d->exp_acc[k] = gemmlowp::Rescale<kAccumulationIntegerBits>(e).raw();
+  }
+  return kTfLiteOk;
+}
+
+void AamlSoftmaxInt8(const AamlSoftmaxData& d, const TfLiteEvalTensor* input,
+                     TfLiteEvalTensor* output) {
+  static const int kAccumulationIntegerBits = 12;
+  using FixedPoint0 = gemmlowp::FixedPoint<int32_t, 0>;
+  const RuntimeShape shape = tflite::micro::GetTensorShape(input);
+  const int trailing_dim = shape.DimensionsCount() - 1;
+  const int depth = shape.Dims(trailing_dim);
+  const int outer_size = shape.FlatSize() / depth;
+  const int8_t* in = tflite::micro::GetTensorData<int8_t>(input);
+  int8_t* out = tflite::micro::GetTensorData<int8_t>(output);
+  for (int i = 0; i < outer_size; ++i, in += depth, out += depth) {
+    int8_t max_in_row = std::numeric_limits<int8_t>::min();
+    for (int c = 0; c < depth; ++c) max_in_row = std::max(max_in_row, in[c]);
+    int32_t sum_raw = 0;  // FixedPointAccum addition is a plain int32 add
+    for (int c = 0; c < depth; ++c) {
+      const int k = max_in_row - in[c];
+      if (d.valid[k]) sum_raw += d.exp_acc[k];
+    }
+    int num_bits_over_unit;
+    const FixedPoint0 shifted_scale = FixedPoint0::FromRaw(GetReciprocal(
+        sum_raw, kAccumulationIntegerBits, &num_bits_over_unit));
+    const int exponent = num_bits_over_unit + 31 - 8;
+    for (int c = 0; c < depth; ++c) {
+      const int k = max_in_row - in[c];
+      if (d.valid[k]) {
+        const int32_t unsat_output = gemmlowp::RoundingDivideByPOT(
+            (shifted_scale * FixedPoint0::FromRaw(d.exp0[k])).raw(), exponent);
+        const int32_t shifted_output = unsat_output - 128;
+        out[c] = static_cast<int8_t>(
+            std::max(std::min(shifted_output, (int32_t)127), (int32_t)-128));
+      } else {
+        out[c] = -128;
+      }
+    }
+  }
+}
+
+TfLiteStatus AamlSoftmaxEval(TfLiteContext* context, TfLiteNode* node) {
+  const auto* d = static_cast<const AamlSoftmaxData*>(node->user_data);
+  if (d->fast) {
+    AamlSoftmaxInt8(*d, tflite::micro::GetEvalInput(context, node, 0),
+                    tflite::micro::GetEvalOutput(context, node, 0));
+    return kTfLiteOk;
+  }
+  return SoftmaxEval(context, node);
+}
+
+}  // namespace
+
+TfLiteRegistration Register_SOFTMAX() {
+  return tflite::micro::RegisterOp(AamlSoftmaxInit, AamlSoftmaxPrepare,
+                                   AamlSoftmaxEval);
+}
+
+}  // namespace tflite

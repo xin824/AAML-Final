@@ -11,6 +11,13 @@
 #include "tensorflow/lite/schema/schema_generated.h"
 #include "tflm_ops.h"
 
+// Build with APP_DEFINES=-DTFLM_OP_PROFILE to get per-op mcycle totals.
+#ifdef TFLM_OP_PROFILE
+#include <new>
+
+#include "op_profiler.h"
+#endif
+
 extern void reset_profile_state();
 extern void print_profile_summary();
 
@@ -53,8 +60,17 @@ void tflm_run_inference(void) {
   ProjectOpResolver resolver;
   tflm_register_project_ops(&resolver);
 
+#ifdef TFLM_OP_PROFILE
+  // Placement new: a static object would need __dso_handle/atexit (bare metal).
+  alignas(OpProfiler) static uint8_t op_profiler_mem[sizeof(OpProfiler)];
+  OpProfiler& op_profiler = *new (op_profiler_mem) OpProfiler();
+  tflite::MicroInterpreter interpreter(model, resolver, tensor_arena,
+                                       sizeof(tensor_arena), nullptr,
+                                       &op_profiler);
+#else
   tflite::MicroInterpreter interpreter(model, resolver, tensor_arena,
                                        sizeof(tensor_arena));
+#endif
   if (interpreter.AllocateTensors() != kTfLiteOk) {
     printf("AllocateTensors failed.\n");
     return;
@@ -79,6 +95,9 @@ void tflm_run_inference(void) {
     model_io_prepare_input(input_1, sample_index);
 
     printf("Running inference...\n");
+#ifdef TFLM_OP_PROFILE
+    op_profiler.Reset();
+#endif
     uint64_t start_cycles = perf_get_mcycle64();
     TfLiteStatus status = interpreter.Invoke();
     uint64_t cycles = perf_get_mcycle64() - start_cycles;
@@ -97,6 +116,10 @@ void tflm_run_inference(void) {
         
     model_io_verify_output(output, sample_index);
     print_duration(cycles);
+#ifdef TFLM_OP_PROFILE
+    printf("Per-op cycles (test case %u):\n", (unsigned)sample_index);
+    op_profiler.Print("cycles");
+#endif
   }
 
   print_profile_summary();

@@ -33,6 +33,7 @@ SECTIONS
         . = ALIGN(4);
         _sdata = .;
         *(.data .data.*)
+        *(.sdata .sdata.*)
         _edata = .;
     } > DDR3_RAM
 
@@ -40,6 +41,11 @@ SECTIONS
         . = ALIGN(4);
         _bss_start = .;
         __bss_start = .;
+        /* [AAML C] small (-msmall-data) zero-init vars too: without these they
+         * land after __bss_end, crt0 never clears them, and stale DDR (which
+         * survives FPGA reprogramming) leaks into C++ static guards/counters. */
+        *(.sbss .sbss.* .gnu.linkonce.sb.*)
+        *(.scommon)
         *(.bss .bss.*)
         *(COMMON)
         . = ALIGN(4);
