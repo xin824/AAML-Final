@@ -7,7 +7,8 @@ Please specify any additional comment you want the TAs to know when grading your
 We use a **custom (rewritten) model**: `Platform/sw/models/bert_medium_int8_opt.tflite`,
 selected in `Platform/sw/project.mk` (committed with `git add -f`).
 The model data header (`model_data.h` / `model_data.c`) is generated from this `.tflite`
-by the existing `sw/Makefile` at build time.
+by the existing `sw/Makefile` at build time (confirmed with the TAs; the generated file
+exceeds GitHub's 100 MB file limit, so it is not committed).
 
 The rewritten model is produced offline from the original `bert_medium_int8.tflite` by
 `Platform/sw/host_sim/rewrite_model.cc` (`cd Platform/sw/host_sim && make model`).
