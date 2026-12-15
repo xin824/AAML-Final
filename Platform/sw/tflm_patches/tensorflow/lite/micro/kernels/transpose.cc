@@ -72,6 +72,44 @@ TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
   return kTfLiteOk;
 }
 
+// [AAML member C] int8 4D transpose with perm (0, 2, 1, 3): the innermost
+// dimension stays contiguous, so whole rows are copied (32-bit words when
+// aligned).  Same result as reference_ops::Transpose.
+#ifndef AAML_TRANSPOSE_FAST
+#define AAML_TRANSPOSE_FAST 1
+#endif
+#if AAML_TRANSPOSE_FAST
+bool TransposeSwap12Int8(const TfLiteEvalTensor* input, const TransposeParams& params,
+                         TfLiteEvalTensor* output) {
+  if (input->type != kTfLiteInt8 || params.perm_count != 4 || input->dims->size != 4 ||
+      params.perm[0] != 0 || params.perm[1] != 2 || params.perm[2] != 1 || params.perm[3] != 3)
+    return false;
+  const int d0 = input->dims->data[0], d1 = input->dims->data[1];
+  const int d2 = input->dims->data[2], d3 = input->dims->data[3];
+  const int8_t* in = tflite::micro::GetTensorData<int8_t>(input);
+  int8_t* out = tflite::micro::GetTensorData<int8_t>(output);
+  const bool words = (d3 % 4) == 0 && (reinterpret_cast<uintptr_t>(in) % 4) == 0 &&
+                     (reinterpret_cast<uintptr_t>(out) % 4) == 0;
+  // out[a][j][i][:] = in[a][i][j][:]
+  for (int a = 0; a < d0; ++a) {
+    for (int j = 0; j < d2; ++j) {
+      for (int i = 0; i < d1; ++i) {
+        const int8_t* src = in + ((a * d1 + i) * d2 + j) * d3;
+        if (words) {
+          const int32_t* s32 = reinterpret_cast<const int32_t*>(src);
+          int32_t* o32 = reinterpret_cast<int32_t*>(out);
+          for (int k = 0; k < d3 / 4; ++k) o32[k] = s32[k];
+        } else {
+          for (int k = 0; k < d3; ++k) out[k] = src[k];
+        }
+        out += d3;
+      }
+    }
+  }
+  return true;
+}
+#endif
+
 TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
   const TfLiteEvalTensor* perm_tensor =
       tflite::micro::GetEvalInput(context, node, kPermTensor);
@@ -90,6 +128,9 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
       tflite::micro::GetEvalInput(context, node, kInputTensor);
   TfLiteEvalTensor* output =
       tflite::micro::GetEvalOutput(context, node, kOutputTensor);
+#if AAML_TRANSPOSE_FAST
+  if (TransposeSwap12Int8(input, params, output)) return kTfLiteOk;
+#endif
   switch (input->type) {
     case kTfLiteFloat32:
       reference_ops::Transpose(params, tflite::micro::GetTensorShape(input),

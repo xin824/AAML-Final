@@ -6,6 +6,15 @@
 #include "tensorflow/lite/kernels/internal/common.h"
 #include "tensorflow/lite/kernels/kernel_util.h"
 
+// Full 256x256 tables (built in Prepare with the reference function) for
+// elementwise ops where neither input is constant along a row.
+#ifndef AAML_ADD_LUT
+#define AAML_ADD_LUT 1
+#endif
+#ifndef AAML_MUL_LUT
+#define AAML_MUL_LUT 0
+#endif
+
 namespace tflite {
 namespace aaml {
 namespace {
@@ -161,6 +170,17 @@ TfLiteStatus FastBinaryPrepare(TfLiteContext* context, BinKind kind,
   }
 
   f->row_const = -1;
+  if (f->cols >= 64 && ((kind == kBinAdd && AAML_ADD_LUT) || (kind == kBinMul && AAML_MUL_LUT))) {
+    f->table = static_cast<int8_t*>(context->AllocatePersistentBuffer(context, 256 * 256));
+    TF_LITE_ENSURE(context, f->table != nullptr);
+    for (int a = 0; a < 256; ++a)
+      for (int b = 0; b < 256; ++b)
+        f->table[a * 256 + b] =
+            ref(static_cast<int8_t>(a - 128), static_cast<int8_t>(b - 128), p);
+    f->row_const = 2;  // full table, Eval indexes [in1][in2]
+    f->ok = true;
+    return kTfLiteOk;
+  }
   if (kind != kBinMul) {
     f->sc1 = static_cast<int32_t*>(
         context->AllocatePersistentBuffer(context, 2 * 256 * sizeof(int32_t)));
@@ -198,6 +218,11 @@ void FastBinaryEval(const FastBinary& f, const int8_t* in1, const int8_t* in2,
   for (int r = 0; r < f.rows; ++r, out += cols) {
     const int8_t* a = in1 + RowBase(f.mode1, r, cols);
     const int8_t* b = in2 + RowBase(f.mode2, r, cols);
+    if (f.row_const == 2) {
+      const int8_t* t = f.table + 128 * 256 + 128;
+      for (int c = 0; c < cols; ++c) out[c] = t[a[c * s1] * 256 + b[c * s2]];
+      continue;
+    }
     if (f.row_const >= 0) {
       const int8_t* other = f.row_const == 0 ? b : a;
       const int os = f.row_const == 0 ? s2 : s1;

@@ -26,6 +26,13 @@ limitations under the License.
 #include "tensorflow/lite/micro/kernels/kernel_util.h"
 #include "tensorflow/lite/micro/micro_log.h"
 
+// AAML_SOFTMAX_V2: same arithmetic as AamlSoftmaxInt8 with the fixed-point
+// multiply and rounding shift written out for non-negative operands
+// (exp values and the reciprocal are >= 0), and no per-element branches.
+#ifndef AAML_SOFTMAX_V2
+#define AAML_SOFTMAX_V2 1
+#endif
+
 namespace tflite {
 namespace {
 
@@ -173,11 +180,67 @@ void AamlSoftmaxInt8(const AamlSoftmaxData& d, const TfLiteEvalTensor* input,
   }
 }
 
+#if AAML_SOFTMAX_V2
+void AamlSoftmaxInt8V2(const AamlSoftmaxData& d, const TfLiteEvalTensor* input,
+                       TfLiteEvalTensor* output) {
+  static const int kAccumulationIntegerBits = 12;
+  const RuntimeShape shape = tflite::micro::GetTensorShape(input);
+  const int trailing_dim = shape.DimensionsCount() - 1;
+  const int depth = shape.Dims(trailing_dim);
+  const int outer_size = shape.FlatSize() / depth;
+  const int8_t* in = tflite::micro::GetTensorData<int8_t>(input);
+  int8_t* out = tflite::micro::GetTensorData<int8_t>(output);
+  const int32_t* exp0 = d.exp0;      // 0 where !valid
+  const int32_t* exp_acc = d.exp_acc;
+  for (int i = 0; i < outer_size; ++i, in += depth, out += depth) {
+    int32_t mx = -128;
+    for (int c = 0; c < depth; ++c) mx = in[c] > mx ? in[c] : mx;
+    int32_t sum_raw = 0;
+    for (int c = 0; c < depth; ++c) sum_raw += exp_acc[mx - in[c]];
+    int num_bits_over_unit;
+    const int32_t scale = GetReciprocal(sum_raw, kAccumulationIntegerBits, &num_bits_over_unit);
+    const int e = num_bits_over_unit + 31 - 8;
+    const int32_t mask = static_cast<int32_t>((1ll << e) - 1);
+    const int32_t half = mask >> 1;
+    const int64_t s64 = scale;
+    for (int c = 0; c < depth; ++c) {
+      // SaturatingRoundingDoublingHighMul for a, b >= 0 (no saturation case).
+      const int32_t h = static_cast<int32_t>((s64 * exp0[mx - in[c]] + (1ll << 30)) >> 31);
+      // RoundingDivideByPOT for h >= 0.
+      int32_t v = (h >> e) + ((h & mask) > half) - 128;
+      v = v > 127 ? 127 : v;
+      out[c] = static_cast<int8_t>(v < -128 ? -128 : v);
+    }
+  }
+}
+#endif
+
 TfLiteStatus AamlSoftmaxEval(TfLiteContext* context, TfLiteNode* node) {
   const auto* d = static_cast<const AamlSoftmaxData*>(node->user_data);
   if (d->fast) {
+#if AAML_SOFTMAX_V2
+    const TfLiteEvalTensor* in = tflite::micro::GetEvalInput(context, node, 0);
+    TfLiteEvalTensor* outt = tflite::micro::GetEvalOutput(context, node, 0);
+    AamlSoftmaxInt8V2(*d, in, outt);
+#if !defined(__riscv)
+    {  // host: compare with the previous (reference-structured) version
+      const int n = tflite::micro::GetTensorShape(in).FlatSize();
+      static int8_t ref[1 << 20];
+      TF_LITE_ENSURE(context, n <= (int)sizeof(ref));
+      TfLiteEvalTensor tmp = *outt;
+      tmp.data.data = ref;
+      AamlSoftmaxInt8(*d, in, &tmp);
+      for (int i = 0; i < n; ++i)
+        if (ref[i] != tflite::micro::GetTensorData<int8_t>(outt)[i]) {
+          MicroPrintf("AAML softmax v2 mismatch at %d", i);
+          return kTfLiteError;
+        }
+    }
+#endif
+#else
     AamlSoftmaxInt8(*d, tflite::micro::GetEvalInput(context, node, 0),
                     tflite::micro::GetEvalOutput(context, node, 0));
+#endif
     return kTfLiteOk;
   }
   return SoftmaxEval(context, node);
