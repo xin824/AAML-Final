@@ -7,6 +7,10 @@
 // 4). Several spans and bursts may be in flight; a burst is issued only when
 // the data FIFO has room for all of its beats, so RREADY never stalls.
 //
+// Multi-byte mode (C, step 9): in byte mode with `out_multi` high, one
+// handshake returns all bytes left in the current word (`out_cnt`, 1..4, in
+// `out_pack` from lane 0 on), so an aligned span streams at 4 bytes/cycle.
+//
 // Any RRESP error or malformed burst (RLAST in the wrong beat) sets `error`.
 // With `abort` high no new bursts start, queued spans and buffered data are
 // dropped, and remaining R beats are drained; `quiet` reports that nothing is
@@ -31,6 +35,9 @@ module npu_axi_rd #(
     output wire [7:0] out_byte,
     output wire [31:0] out_word,
     output wire out_last,
+    input  wire out_multi,
+    output wire [2:0] out_cnt,
+    output wire [31:0] out_pack,
 
     output wire quiet,
     output reg  error,
@@ -117,9 +124,16 @@ module npu_axi_rd #(
     assign out_valid = has_meta && fifo_count != 0 && !abort && !error;
     assign out_word = head_data;
     assign out_byte = head_data[8 * bpos +: 8];
-    assign out_last = head_word ? pos == (head_len >> 2) - 16'd1 : pos == head_len - 16'd1;
+    assign out_pack = head_data >> {bpos, 3'b000};
+    wire multi = out_multi && !head_word;
+    wire [15:0] remain = head_len - pos;
+    wire [2:0] avail = 3'd4 - {1'b0, bpos};
+    wire multi_last = remain <= {13'b0, avail};
+    assign out_cnt = !multi ? 3'd1 : multi_last ? remain[2:0] : avail;
+    assign out_last = head_word ? pos == (head_len >> 2) - 16'd1 :
+                      multi ? multi_last : pos == head_len - 16'd1;
     wire out_fire = out_valid && out_ready;
-    wire pop = out_fire && (head_word || bpos == 2'd3 || out_last);
+    wire pop = out_fire && (head_word || multi || bpos == 2'd3 || out_last);
     wire meta_pop = out_fire && out_last;
 
     assign quiet = !ar_pending && bursts == 0;
@@ -189,8 +203,8 @@ module npu_axi_rd #(
                               {{META_LOG2{1'b0}}, meta_pop};
                 if (meta_pop) meta_rd <= meta_rd + 1'b1;
                 if (out_fire) begin
-                    pos <= out_last ? 16'd0 : pos + 16'd1;
-                    bpos_r <= bpos + 2'd1;
+                    pos <= out_last ? 16'd0 : pos + {13'b0, out_cnt};
+                    bpos_r <= bpos + out_cnt[1:0];
                 end
             end
             if (push) fifo_wr <= fifo_wr + 1'b1;

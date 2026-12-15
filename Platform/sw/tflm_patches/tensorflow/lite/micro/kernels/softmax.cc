@@ -98,6 +98,8 @@ TfLiteStatus SoftmaxEval(TfLiteContext* context, TfLiteNode* node) {
 struct AamlSoftmaxData {
   SoftmaxParams base;  // must stay first (SoftmaxPrepare uses it)
   bool fast;
+  bool fused_lut;         // input 1: y = lut[x + 128] (rewrite_model MUL fusion)
+  int8_t lut[256];
   uint8_t valid[256];     // index k = -input_diff
   int32_t exp0[256];      // exp_on_negative_values(...).raw()
   int32_t exp_acc[256];   // Rescale<kAccumulationIntegerBits>(...).raw()
@@ -106,14 +108,38 @@ struct AamlSoftmaxData {
 void* AamlSoftmaxInit(TfLiteContext* context, const char* buffer, size_t length) {
   auto* d = static_cast<AamlSoftmaxData*>(
       context->AllocatePersistentBuffer(context, sizeof(AamlSoftmaxData)));
-  if (d != nullptr) d->fast = false;
+  if (d != nullptr) d->fast = d->fused_lut = false;
   return d;
 }
 
 TfLiteStatus AamlSoftmaxPrepare(TfLiteContext* context, TfLiteNode* node) {
-  TF_LITE_ENSURE_OK(context, SoftmaxPrepare(context, node));
   auto* d = static_cast<AamlSoftmaxData*>(node->user_data);
   MicroContext* mc = GetMicroContext(context);
+  d->fused_lut = NumInputs(node) == 2;
+  if (!d->fused_lut) {
+    TF_LITE_ENSURE_OK(context, SoftmaxPrepare(context, node));
+  } else {
+#if AAML_SOFTMAX_V2
+    // Softmax of y = lut[x]: parameters from y's quantization (the table).
+    TF_LITE_ENSURE(context, node->user_data != nullptr);
+    TfLiteTensor* x = mc->AllocateTempInputTensor(node, 0);
+    TfLiteTensor* lut = mc->AllocateTempInputTensor(node, 1);
+    TfLiteTensor* out = mc->AllocateTempOutputTensor(node, 0);
+    TF_LITE_ENSURE(context, x && lut && out);
+    TF_LITE_ENSURE(context, x->type == kTfLiteInt8 && lut->type == kTfLiteInt8 &&
+                                out->type == kTfLiteInt8 && NumElements(lut) == 256 &&
+                                lut->data.int8 != nullptr);
+    for (int i = 0; i < 256; ++i) d->lut[i] = lut->data.int8[i];
+    TF_LITE_ENSURE_OK(context, CalculateSoftmaxParams(
+        context, lut, out, static_cast<TfLiteSoftmaxParams*>(node->builtin_data), &d->base));
+    mc->DeallocateTempTfLiteTensor(x);
+    mc->DeallocateTempTfLiteTensor(lut);
+    mc->DeallocateTempTfLiteTensor(out);
+#else
+    MicroPrintf("SOFTMAX with a MUL table needs AAML_SOFTMAX_V2");
+    return kTfLiteError;
+#endif
+  }
   TfLiteTensor* input = mc->AllocateTempInputTensor(node, 0);
   TfLiteTensor* output = mc->AllocateTempOutputTensor(node, 0);
   TF_LITE_ENSURE(context, input != nullptr && output != nullptr);
@@ -192,9 +218,23 @@ void AamlSoftmaxInt8V2(const AamlSoftmaxData& d, const TfLiteEvalTensor* input,
   int8_t* out = tflite::micro::GetTensorData<int8_t>(output);
   const int32_t* exp0 = d.exp0;      // 0 where !valid
   const int32_t* exp_acc = d.exp_acc;
-  for (int i = 0; i < outer_size; ++i, in += depth, out += depth) {
+  const int8_t* const lut = d.fused_lut ? d.lut + 128 : nullptr;
+  static int8_t yrow[1024];
+  const int8_t* row_in = in;
+  for (int i = 0; i < outer_size; ++i, row_in += depth, out += depth) {
     int32_t mx = -128;
-    for (int c = 0; c < depth; ++c) mx = in[c] > mx ? in[c] : mx;
+    const int8_t* in;
+    if (lut != nullptr && depth <= 1024) {
+      for (int c = 0; c < depth; ++c) {
+        const int32_t v = lut[row_in[c]];
+        yrow[c] = static_cast<int8_t>(v);
+        mx = v > mx ? v : mx;
+      }
+      in = yrow;
+    } else {
+      in = row_in;
+      for (int c = 0; c < depth; ++c) mx = in[c] > mx ? in[c] : mx;
+    }
     int32_t sum_raw = 0;
     for (int c = 0; c < depth; ++c) sum_raw += exp_acc[mx - in[c]];
     int num_bits_over_unit;
@@ -221,15 +261,25 @@ TfLiteStatus AamlSoftmaxEval(TfLiteContext* context, TfLiteNode* node) {
 #if AAML_SOFTMAX_V2
     const TfLiteEvalTensor* in = tflite::micro::GetEvalInput(context, node, 0);
     TfLiteEvalTensor* outt = tflite::micro::GetEvalOutput(context, node, 0);
+    TF_LITE_ENSURE(context, !d->fused_lut ||
+                                tflite::micro::GetTensorShape(in).Dims(
+                                    tflite::micro::GetTensorShape(in).DimensionsCount() - 1) <= 1024);
     AamlSoftmaxInt8V2(*d, in, outt);
 #if !defined(__riscv)
     {  // host: compare with the previous (reference-structured) version
       const int n = tflite::micro::GetTensorShape(in).FlatSize();
       static int8_t ref[1 << 20];
+      static int8_t yin[1 << 20];
       TF_LITE_ENSURE(context, n <= (int)sizeof(ref));
       TfLiteEvalTensor tmp = *outt;
       tmp.data.data = ref;
-      AamlSoftmaxInt8(*d, in, &tmp);
+      TfLiteEvalTensor ytmp = *in;
+      if (d->fused_lut) {  // the reference sees the MUL output
+        for (int i = 0; i < n; ++i)
+          yin[i] = d->lut[tflite::micro::GetTensorData<int8_t>(in)[i] + 128];
+        ytmp.data.data = yin;
+      }
+      AamlSoftmaxInt8(*d, &ytmp, &tmp);
       for (int i = 0; i < n; ++i)
         if (ref[i] != tflite::micro::GetTensorData<int8_t>(outt)[i]) {
           MicroPrintf("AAML softmax v2 mismatch at %d", i);
@@ -243,6 +293,7 @@ TfLiteStatus AamlSoftmaxEval(TfLiteContext* context, TfLiteNode* node) {
 #endif
     return kTfLiteOk;
   }
+  if (d->fused_lut) return kTfLiteError;
   return SoftmaxEval(context, node);
 }
 

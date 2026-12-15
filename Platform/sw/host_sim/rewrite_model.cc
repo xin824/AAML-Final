@@ -587,6 +587,47 @@ static int FuseAddIntoLayerNorm() {
 }
 
 // ---------------------------------------------------------------------------
+// MUL -> SOFTMAX fusion: the attention scale y = MUL(x, c) with a constant
+// scalar c, read only by SOFTMAX, becomes a 256-entry int8 table y = T[x]
+// (computed with the reference MUL arithmetic) passed as SOFTMAX input 1 with
+// y's quantization; the softmax kernel (tflm_patches/.../softmax.cc) looks
+// values up instead of reading a separate MUL output.
+// ---------------------------------------------------------------------------
+static int FuseMulIntoSoftmax() {
+  RebuildLive();
+  std::set<int> graph_out(G->outputs.begin(), G->outputs.end());
+  int n = 0;
+  for (size_t i = 0; i < G->operators.size(); ++i) {
+    if (removed.count((int)i) || Code((int)i) != BuiltinOperator_SOFTMAX) continue;
+    OperatorT& sm = *G->operators[i];
+    if (sm.inputs.size() != 1) continue;
+    const int y = sm.inputs[0];
+    const int mul = LiveProducer(y);
+    if (mul < 0 || Code(mul) != BuiltinOperator_MUL || !ActNone(mul)) continue;
+    if (graph_out.count(y) || live_cons[y].size() != 1 || !Int8(y)) continue;
+    const OperatorT& M = *G->operators[mul];
+    int vi = -1;
+    for (int k = 0; k < 2; ++k) {
+      const int c = M.inputs[1 - k];
+      if (IsConst(c) && Data(c).size() == 1 && Int8(c) && Int8(M.inputs[k]) &&
+          T(M.inputs[k])->shape == T(y)->shape)
+        vi = k;
+    }
+    if (vi < 0) continue;
+    const int x = M.inputs[vi];
+    const int8_t cv = (int8_t)Data(M.inputs[1 - vi])[0];
+    std::vector<uint8_t> lut(256);
+    for (int v = -128; v < 128; ++v)
+      lut[v + 128] = (uint8_t)EvalBinary(mul, vi == 0 ? (int8_t)v : cv, vi == 0 ? cv : (int8_t)v);
+    sm.inputs = {x, AddTensor(T(y)->name + "/lut", TensorType_INT8, {256}, lut, y)};
+    removed.insert(mul);
+    ++n;
+    RebuildLive();
+  }
+  return n;
+}
+
+// ---------------------------------------------------------------------------
 // RESHAPE folding: a RESHAPE next to a TRANSPOSE with perm (0,2,1,3) only
 // changes the tensor's dims, not its bytes.  The transpose kernel
 // (tflm_patches/.../transpose.cc) takes its 4D view from whichever side is
@@ -679,7 +720,7 @@ static void Compact() {
 int main(int argc, char** argv) {
   CHECK(argc >= 3, "usage: rewrite_model in.tflite out.tflite [--no-const-attn] [--no-cls]");
   bool do_const = true, do_cls = true, do_ident = true, do_ln = true, do_reshape = true,
-       do_addln = true;
+       do_addln = true, do_smxmul = true;
   for (int i = 3; i < argc; ++i) {
     if (!strcmp(argv[i], "--no-const-attn")) do_const = false;
     else if (!strcmp(argv[i], "--no-cls")) do_cls = false;
@@ -687,6 +728,7 @@ int main(int argc, char** argv) {
     else if (!strcmp(argv[i], "--no-layernorm")) do_ln = false;
     else if (!strcmp(argv[i], "--no-reshape-fold")) do_reshape = false;
     else if (!strcmp(argv[i], "--no-add-ln")) do_addln = false;
+    else if (!strcmp(argv[i], "--no-softmax-mul")) do_smxmul = false;
   }
   std::ifstream f(argv[1], std::ios::binary);
   std::vector<char> buf((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
@@ -710,6 +752,7 @@ int main(int argc, char** argv) {
   if (do_ident) printf("identity / dead ops removed: %d\n", RemoveIdentityOps());
   if (do_ln) printf("layernorms fused: %d\n", FuseLayerNorms());
   if (do_ln && do_addln) printf("ADDs fused into layernorms: %d\n", FuseAddIntoLayerNorm());
+  if (do_smxmul) printf("MULs fused into softmax: %d\n", FuseMulIntoSoftmax());
   if (do_reshape) printf("reshapes folded into transposes: %d\n", FoldReshapes());
 
   // Emit the new operator list.
