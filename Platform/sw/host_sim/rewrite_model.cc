@@ -546,6 +546,47 @@ static int FuseLayerNorms() {
 }
 
 // ---------------------------------------------------------------------------
+// ADD -> AAML_LAYERNORM fusion: when the LayerNorm input x = ADD(a, b) is used
+// only by the LayerNorm, the op takes a and b instead (inputs 0 and 11) plus a
+// carrier with x's quantization (input 12) and computes x row by row.  a must
+// have x's shape; b may have x's shape or be one row broadcast to every row.
+// ---------------------------------------------------------------------------
+static int FuseAddIntoLayerNorm() {
+  RebuildLive();
+  std::set<int> graph_out(G->outputs.begin(), G->outputs.end());
+  int n = 0;
+  for (auto& kv : insert_before) {
+    for (auto& opp : kv.second) {
+      OperatorT& ln = *opp;
+      if (ln.opcode_index != ln_opcode || ln.inputs.size() != 11) continue;
+      const int x = ln.inputs[0];
+      const int add = LiveProducer(x);
+      if (add < 0 || Code(add) != BuiltinOperator_ADD || !ActNone(add)) continue;
+      if (graph_out.count(x) || live_cons[x].size() != 1) continue;  // only the LN (-1)
+      int a = G->operators[add]->inputs[0], b = G->operators[add]->inputs[1];
+      if (!Int8(a) || !Int8(b) || !Int8(x)) continue;
+      const int cols = T(x)->shape.back();
+      auto elems = [](int t) { int e = 1; for (int d : T(t)->shape) e *= d; return e; };
+      auto full = [&](int t) { return T(t)->shape == T(x)->shape; };
+      auto rowvec = [&](int t) { return T(t)->shape.back() == cols && elems(t) == cols; };
+      bool swap = false;
+      if (!full(a)) { if (!full(b)) continue; swap = true; }
+      const int fa = swap ? b : a, fb = swap ? a : b;
+      if (!(full(fb) || rowvec(fb))) continue;
+      // Keep ADD's operand order (a, b): the kernel indexes the table [a][b].
+      ln.inputs[0] = fa;
+      ln.inputs.push_back(fb);
+      ln.inputs.push_back(AddTensor(T(x)->name + "/q", TensorType_INT8, {1}, {0}, x));
+      ln.inputs.push_back(AddTensor(T(x)->name + "/swap", TensorType_INT8, {1}, {swap ? 1 : 0}, x));
+      removed.insert(add);
+      ++n;
+      RebuildLive();
+    }
+  }
+  return n;
+}
+
+// ---------------------------------------------------------------------------
 // RESHAPE folding: a RESHAPE next to a TRANSPOSE with perm (0,2,1,3) only
 // changes the tensor's dims, not its bytes.  The transpose kernel
 // (tflm_patches/.../transpose.cc) takes its 4D view from whichever side is
@@ -637,13 +678,15 @@ static void Compact() {
 
 int main(int argc, char** argv) {
   CHECK(argc >= 3, "usage: rewrite_model in.tflite out.tflite [--no-const-attn] [--no-cls]");
-  bool do_const = true, do_cls = true, do_ident = true, do_ln = true, do_reshape = true;
+  bool do_const = true, do_cls = true, do_ident = true, do_ln = true, do_reshape = true,
+       do_addln = true;
   for (int i = 3; i < argc; ++i) {
     if (!strcmp(argv[i], "--no-const-attn")) do_const = false;
     else if (!strcmp(argv[i], "--no-cls")) do_cls = false;
     else if (!strcmp(argv[i], "--no-identity")) do_ident = false;
     else if (!strcmp(argv[i], "--no-layernorm")) do_ln = false;
     else if (!strcmp(argv[i], "--no-reshape-fold")) do_reshape = false;
+    else if (!strcmp(argv[i], "--no-add-ln")) do_addln = false;
   }
   std::ifstream f(argv[1], std::ios::binary);
   std::vector<char> buf((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
@@ -666,6 +709,7 @@ int main(int argc, char** argv) {
   if (do_cls) RewriteClsTail(blocks.back());
   if (do_ident) printf("identity / dead ops removed: %d\n", RemoveIdentityOps());
   if (do_ln) printf("layernorms fused: %d\n", FuseLayerNorms());
+  if (do_ln && do_addln) printf("ADDs fused into layernorms: %d\n", FuseAddIntoLayerNorm());
   if (do_reshape) printf("reshapes folded into transposes: %d\n", FoldReshapes());
 
   // Emit the new operator list.

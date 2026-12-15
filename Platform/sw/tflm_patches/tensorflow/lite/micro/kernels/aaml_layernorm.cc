@@ -53,7 +53,13 @@ namespace tflite {
 namespace {
 
 enum { kX = 0, kGamma, kBeta, kQMean, kQSq, kQVar, kQR, kQ127, kQ128, kQ129, kQ130,
-       kNumInputs };
+       kNumInputs,
+       // Fused residual ADD (rewrite_model FuseAddIntoLayerNorm): input kX is
+       // then the full-shape ADD operand, plus:
+       kAddOther = kNumInputs,  // other ADD operand (full shape or one row)
+       kQX,                     // carrier: quantization of x = ADD output
+       kSwap,                   // carrier data: 1 if kAddOther is ADD's input 0
+       kNumInputsFused };
 
 struct QP {
   float scale;
@@ -114,6 +120,10 @@ struct LnData {
   int last_key;          // (r, mean) that t129tab was built for
   int8_t t129tab[256];   // MUL(mean, v), index v + 128
   bool mismatch;         // host only: fast requant differed from reference
+  bool fused_add;        // x = ADD(input kX, input kAddOther), see enum
+  bool other_row;        // kAddOther is one row broadcast to every row
+  int8_t* addx;          // [kX value + 128][other + 128] = x
+  int8_t* xrow;          // [n] current x row
 #if AAML_LN_LUT >= 1
   int8_t* sqall;         // [mean + 128][x + 128] = SQDIFF(x, mean)
   int8_t* t127all;       // [r + 128][c] = MUL(r, gamma[c])
@@ -291,10 +301,12 @@ void* LnInit(TfLiteContext* context, const char*, size_t) {
 }
 
 TfLiteStatus LnPrepare(TfLiteContext* context, TfLiteNode* node) {
-  TF_LITE_ENSURE_EQ(context, NumInputs(node), kNumInputs);
+  const bool fused = NumInputs(node) == kNumInputsFused;
+  TF_LITE_ENSURE(context, fused || NumInputs(node) == kNumInputs);
   TF_LITE_ENSURE_EQ(context, NumOutputs(node), 1);
   auto* d = static_cast<LnData*>(node->user_data);
   MicroContext* mc = GetMicroContext(context);
+  d->fused_add = fused;
   QP q[kNumInputs];
   int n = 0;
   for (int i = 0; i < kNumInputs; ++i) {
@@ -311,6 +323,37 @@ TfLiteStatus LnPrepare(TfLiteContext* context, TfLiteNode* node) {
   TF_LITE_ENSURE_TYPES_EQ(context, out->type, kTfLiteInt8);
   const QP qo = QuantOf(out);
   mc->DeallocateTempTfLiteTensor(out);
+
+  if (fused) {
+#if AAML_LN_LUT >= 1
+    // x = ADD(a, b) with the reference ADD arithmetic (add_common.cc), as a
+    // table indexed [full operand][other operand].
+    TfLiteTensor* o = mc->AllocateTempInputTensor(node, kAddOther);
+    TfLiteTensor* qx = mc->AllocateTempInputTensor(node, kQX);
+    TfLiteTensor* sw = mc->AllocateTempInputTensor(node, kSwap);
+    TF_LITE_ENSURE(context, o && qx && sw && sw->data.int8);
+    TF_LITE_ENSURE_TYPES_EQ(context, o->type, kTfLiteInt8);
+    const QP qf = q[kX], qv = QuantOf(o), qxx = QuantOf(qx);
+    const bool swap = sw->data.int8[0] != 0;
+    d->other_row = NumElements(o) == n;
+    mc->DeallocateTempTfLiteTensor(o);
+    mc->DeallocateTempTfLiteTensor(qx);
+    mc->DeallocateTempTfLiteTensor(sw);
+    const BinP ap = swap ? MakeAdd(qv, qf, qxx) : MakeAdd(qf, qv, qxx);
+    d->addx = static_cast<int8_t*>(context->AllocatePersistentBuffer(context, 256 * 256));
+    d->xrow = static_cast<int8_t*>(context->AllocatePersistentBuffer(context, n));
+    TF_LITE_ENSURE(context, d->addx && d->xrow);
+    for (int f = -128; f < 128; ++f)
+      for (int v = -128; v < 128; ++v) {
+        const int8_t a = static_cast<int8_t>(swap ? v : f), b = static_cast<int8_t>(swap ? f : v);
+        d->addx[(f + 128) * 256 + v + 128] = BinOut(BinScale1(a, ap) + BinScale2(b, ap), ap);
+      }
+    q[kX] = qxx;  // the LayerNorm sees x's quantization
+#else
+    MicroPrintf("AAML_LAYERNORM: fused ADD needs AAML_LN_LUT >= 1");
+    return kTfLiteError;
+#endif
+  }
 
   d->n = n;
   d->mean1 = MakeMean(q[kX], q[kQMean]);
@@ -433,6 +476,7 @@ inline int32_t RqChecked(int32_t x, const Rq& rq, LnData* d) {
 
 TfLiteStatus LnEval(TfLiteContext* context, TfLiteNode* node) {
   auto* d = static_cast<LnData*>(node->user_data);
+  if (d->fused_add) return kTfLiteError;  // needs LnEvalLut
   const TfLiteEvalTensor* xt = micro::GetEvalInput(context, node, kX);
   TfLiteEvalTensor* yt = micro::GetEvalOutput(context, node, 0);
   const int n = d->n;
@@ -521,7 +565,7 @@ TfLiteStatus LnEvalLut(TfLiteContext* context, TfLiteNode* node) {
   TfLiteEvalTensor* yt = micro::GetEvalOutput(context, node, 0);
   const int n = d->n;
   const int rows = ElementCount(*xt->dims) / n;
-  const int8_t* x = micro::GetTensorData<int8_t>(xt);
+  const int8_t* xin = micro::GetTensorData<int8_t>(xt);
   int8_t* y = micro::GetTensorData<int8_t>(yt);
   const int8_t* subtab = d->subtab;
   const int32_t* sub_row = d->sub_row;
@@ -537,7 +581,20 @@ TfLiteStatus LnEvalLut(TfLiteContext* context, TfLiteNode* node) {
   const int32_t* add_sc1 = d->add_sc1 + 128;
   const int32_t* add_sc2 = d->add_sc2 + 128;
 #endif
-  for (int r = 0; r < rows; ++r, x += n, y += n) {
+  const int8_t* other = nullptr;
+  const int8_t* const addx = d->fused_add ? d->addx + 128 * 256 + 128 : nullptr;
+  if (d->fused_add) other = micro::GetTensorData<int8_t>(micro::GetEvalInput(context, node, kAddOther));
+  for (int r = 0; r < rows; ++r, y += n) {
+    const int8_t* x;
+    if (addx) {
+      const int8_t* fr = xin + r * n;
+      const int8_t* orow = d->other_row ? other : other + r * n;
+      int8_t* xr = d->xrow;
+      for (int c = 0; c < n; ++c) xr[c] = addx[fr[c] * 256 + orow[c]];
+      x = xr;
+    } else {
+      x = xin + r * n;
+    }
     int32_t sum = 0;
     for (int c = 0; c < n; ++c) sum += x[c];
 #if AAML_LN_LUT >= 3
