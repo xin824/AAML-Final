@@ -24,6 +24,16 @@ never on input values, and are mathematically equivalent for any input:
 2. **CLS-only tail.** The model output only reads row 0 (`STRIDED_SLICE` before the
    pooler), so after the last attention residual ADD only row 0 is computed
    (LayerNorm, FFN, LayerNorm).
+3. **LayerNorm fusion.** Each int8 LayerNorm subgraph (MEAN, SQUARED_DIFFERENCE, MEAN,
+   RSQRT, MUL, MUL, MUL, SUB, ADD) becomes one `AAML_LAYERNORM` custom op (see below).
+4. **Residual ADD → LayerNorm.** When a LayerNorm input is a residual `ADD(a, b)` used only
+   by that LayerNorm, the ADD is folded into the `AAML_LAYERNORM` op (it gets `a`, `b`
+   and the ADD's output quantization) and computed row by row inside it.
+5. **Attention-scale MUL → SOFTMAX.** The `MUL(x, constant scalar)` that feeds each
+   remaining SOFTMAX is replaced by a 256-entry int8 table (computed with the reference MUL
+   arithmetic) given to SOFTMAX as a second input; the softmax kernel looks values up.
+6. **RESHAPE folding.** RESHAPEs next to a `TRANSPOSE` with perm (0,2,1,3) only change
+   dims, not bytes, so they are removed and the transpose reads/writes the reshaped view.
 
 Verification: outputs are bit-identical to the original model on the 5 public tests and
 30 random inputs (`host_sim`, see `Platform/sw/host_sim/README.md`).
@@ -36,7 +46,30 @@ Verification: outputs are bit-identical to the original model on the 5 public te
   after `__bss_end` and never cleared by `crt0`. Because DDR keeps its contents across FPGA
   reprogramming, stale values there could break C++ static guards and counters
   (e.g. `total_pass_count`). `.sdata*`/`.sbss*` are now inside `.data`/`.bss`.
+- **NPU load path widened to 4 bytes/cycle** (`npu_axi_rd.v`, `npu_dispatch.v`,
+  `npu_gemm.v`): each X/W bank of the GEMM local buffer is split into 4 byte lanes so a
+  32-bit AXI word is written in one cycle at any alignment. AXI interface, descriptor ABI,
+  clock (65 MHz) and memory map are unchanged; Verilator tests in `Platform/hw/tests/npu`
+  pass (`make -C Platform/hw/tests/npu test`), post-route WNS +0.265 ns / WHS +0.011 ns.
 - Optional per-op cycle profile: `make -C Platform/sw all BUILD_DIR=$PWD/Platform/build/sw APP_DEFINES=-DTFLM_OP_PROFILE`.
+
+### Custom memory layout
+The custom model keeps the original tensors' int8 memory layout; the only extra model
+tensors are small constant tables / quantization carriers added by the rewrites above.
+`TENSOR_ARENA_SIZE` in `Platform/sw/project.mk` is raised to 16,000,000 bytes because the
+kernels below allocate their Prepare-time tables in the arena.
+
+### Prepare-time preprocessing (not timed)
+Following the TA Q&A, these tables are built in the kernels' **Prepare** (during
+`AllocateTensors`, outside the timed `Invoke`) from the model's quantization parameters and
+constant tensors only (never from input data). Each is filled by running the same reference
+integer arithmetic for every possible int8 input, so the results are bit-exact:
+- `AAML_LAYERNORM` (`aaml_layernorm.cc`): per-node tables for SQUARED_DIFFERENCE,
+  RSQRT, the gamma MUL, the two requantizing MULs, SUB, the final ADD, the fused residual
+  ADD, and integer thresholds that replace the MEAN rounding.
+- `ADD` (`aaml_fast_binary.cc`): a 256×256 int8 table for int8 ADDs with ≥ 64 columns.
+- `SOFTMAX` (`softmax.cc`): exp() tables over the 256 possible `x - max` values.
+- `FULLY_CONNECTED` / `BATCH_MATMUL`: NPU descriptors, bias′ and requantization records.
 
 ### Custom operator
 `AAML_LAYERNORM` (custom op, `tflm_patches/.../aaml_layernorm.cc`) replaces each LayerNorm

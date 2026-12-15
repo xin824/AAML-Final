@@ -124,3 +124,23 @@ make -C Platform/hw/tests/npu test
 
 **目前效能瓶頸**：A 的 local buffer 每 cycle 只能寫入 1 byte，所以 operator 主要受載入速度限制。例如 FC `(9,125,512)` 約 78k cycles，幾乎等於要載入的 W+X bytes 數。把 `npu_gemm` 的 X/W 寫入埠加寬到每 cycle 4 bytes（和 32-bit AXI 相同），可以直接縮短載入時間，這部分要 A 配合。
 
+
+**Step 9 優化（2026-12-16，branch `c/step9`）**：每一項單獨上板量測（profiling build，test 0 每種 op 的 cycles），只保留有效的。全部在 host_sim 對原始模型 5 筆 public + 30 筆隨機輸入 BIT-EXACT。
+
+| 項目 | 改動 | 每筆 cycles | 結果 |
+| --- | --- | --- | --- |
+| 起點（step 8） | | ≈334M | |
+| LayerNorm 查表 L1→L3 | Prepare 建表、MEAN 改整數門檻 | 238.5M | 保留 L3（LN 164M→68.5M） |
+| LayerNorm L4（每 row 快取 t130） | | 197.1M→199.5M（變慢） | 不保留 |
+| ADD 256×256 表 | `aaml_fast_binary.cc` | 205.2M | 保留（ADD 61.8M→28.6M） |
+| MUL 256×256 表 | | 無變化 | 不保留（`AAML_MUL_LUT=0`） |
+| SOFTMAX v2 | 無分支 rounding | 197.1M | 保留（23.5M→15.4M） |
+| TRANSPOSE (0,2,1,3) 快速路徑 | 64-byte 區塊 word copy | 189.7M | 保留（13.9M→6.4M） |
+| RESHAPE 摺疊進 TRANSPOSE | rewrite_model | 185.0M | 保留（RESHAPE 5.0M→0） |
+| 殘差 ADD 併入 LayerNorm | rewrite_model + LN kernel | 182.3M | 保留 |
+| attention scale MUL 併入 SOFTMAX | 256 項表 | 180.7M | 保留（MUL 4.7M→0，SOFTMAX +2.5M） |
+| **NPU 每 cycle 寫入 4 bytes** | X/W bank 拆成 4 個 byte lane；AXI reader 一次給整個 word | **149.1M** | 保留（FC 58.7M→27.2M） |
+
+- 硬體：Verilator `make -C Platform/hw/tests/npu test` 全部 PASS；Vivado post-route WNS +0.265 ns、WHS +0.011 ns；BRAM 68.5%→74.4%，LUT 57.2%。AXI 介面、descriptor、時脈 65 MHz 都沒變。
+- 最終驗證：`make sw_build` 預設 build（`TENSOR_ARENA_SIZE` 改為 16,000,000），先把 DDR 填 `0xFF` 再跑：**5/5 PASS，共 748,630,211 cycles**（每筆約 149.7M）。相比 step 8 的 1,677,175,596 約快 2.24×，相比模板 263.12G 約快 351×。
+- 目前每筆的分布：LAYERNORM 91.6M（61%，CPU，受 32 KB D-cache 限制）、FC 27.2M、SOFTMAX 17.9M、TRANSPOSE 6.4M、ADD 3.9M。
