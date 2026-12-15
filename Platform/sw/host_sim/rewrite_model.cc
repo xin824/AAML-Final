@@ -545,6 +545,55 @@ static int FuseLayerNorms() {
   return fused;
 }
 
+// ---------------------------------------------------------------------------
+// RESHAPE folding: a RESHAPE next to a TRANSPOSE with perm (0,2,1,3) only
+// changes the tensor's dims, not its bytes.  The transpose kernel
+// (tflm_patches/.../transpose.cc) takes its 4D view from whichever side is
+// 4D, so
+//   RESHAPE(a -> b) -> TRANSPOSE(b)   becomes TRANSPOSE(a), and
+//   TRANSPOSE(-> a) -> RESHAPE(a -> b) becomes TRANSPOSE(-> b),
+// which removes one full copy of the tensor per RESHAPE.
+// ---------------------------------------------------------------------------
+static bool IsSwap12(int op) {
+  if (op < 0 || Code(op) != BuiltinOperator_TRANSPOSE) return false;
+  int p = G->operators[op]->inputs[1];
+  if (!IsConst(p) || Data(p).size() != 16) return false;
+  int32_t v[4];
+  memcpy(v, Data(p).data(), 16);
+  return v[0] == 0 && v[1] == 2 && v[2] == 1 && v[3] == 3;
+}
+static int FoldReshapes() {
+  std::set<int> io(G->outputs.begin(), G->outputs.end());
+  io.insert(G->inputs.begin(), G->inputs.end());
+  int n = 0;
+  RebuildLive();
+  for (size_t i = 0; i < G->operators.size(); ++i) {
+    if (removed.count((int)i) || Code((int)i) != BuiltinOperator_RESHAPE) continue;
+    OperatorT& r = *G->operators[i];
+    const int a = r.inputs[0], b = r.outputs[0];
+    if (!Int8(a) || !Int8(b) || Scale(a) != Scale(b) || Zp(a) != Zp(b)) continue;
+    if (io.count(a) || io.count(b)) continue;
+    // RESHAPE(a -> b) -> TRANSPOSE(b)
+    if (live_cons[b].size() == 1 && IsSwap12(live_cons[b][0]) && T(b)->shape.size() == 4) {
+      G->operators[live_cons[b][0]]->inputs[0] = a;
+      removed.insert((int)i);
+      ++n;
+      RebuildLive();
+      continue;
+    }
+    // TRANSPOSE(-> a) -> RESHAPE(a -> b)
+    const int t = LiveProducer(a);
+    if (IsSwap12(t) && live_cons[a].size() == 1 && T(a)->shape.size() == 4) {
+      G->operators[t]->outputs[0] = b;
+      producer[b] = t;
+      removed.insert((int)i);
+      ++n;
+      RebuildLive();
+    }
+  }
+  return n;
+}
+
 // Drop tensors no operator uses (TFLM would still reserve arena for them) and
 // buffers no tensor uses (the removed Q/K weights), then renumber.
 static void Compact() {
@@ -588,12 +637,13 @@ static void Compact() {
 
 int main(int argc, char** argv) {
   CHECK(argc >= 3, "usage: rewrite_model in.tflite out.tflite [--no-const-attn] [--no-cls]");
-  bool do_const = true, do_cls = true, do_ident = true, do_ln = true;
+  bool do_const = true, do_cls = true, do_ident = true, do_ln = true, do_reshape = true;
   for (int i = 3; i < argc; ++i) {
     if (!strcmp(argv[i], "--no-const-attn")) do_const = false;
     else if (!strcmp(argv[i], "--no-cls")) do_cls = false;
     else if (!strcmp(argv[i], "--no-identity")) do_ident = false;
     else if (!strcmp(argv[i], "--no-layernorm")) do_ln = false;
+    else if (!strcmp(argv[i], "--no-reshape-fold")) do_reshape = false;
   }
   std::ifstream f(argv[1], std::ios::binary);
   std::vector<char> buf((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
@@ -616,6 +666,7 @@ int main(int argc, char** argv) {
   if (do_cls) RewriteClsTail(blocks.back());
   if (do_ident) printf("identity / dead ops removed: %d\n", RemoveIdentityOps());
   if (do_ln) printf("layernorms fused: %d\n", FuseLayerNorms());
+  if (do_reshape) printf("reshapes folded into transposes: %d\n", FoldReshapes());
 
   // Emit the new operator list.
   std::vector<std::unique_ptr<OperatorT>> ops;
