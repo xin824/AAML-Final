@@ -173,9 +173,14 @@ wire EX_has_result = EX_done && EX_pc_valid_out && EX_is_impl_out;
 // All flow control lives in PipelineCtrl; these are the raw conditions it
 // works from, and the enables/clears it hands back.
 wire pc_en, ID_en, ID_clear, EX_en, EX_clear, MEM_en, MEM_clear, WB_en, WB_clear;
-wire ras_clear;
+wire ras_clear, ras_hold, ras_predict_hit;
 
-assign redirect_valid_o = redirect_flush | ras_predict_valid;
+// Same function as redirect_flush | ras_predict_valid. ras_predict_valid is
+// EX_en & ~ras_clear & ras_predict_hit with ras_clear = redirect_flush |
+// ras_hold, and f | (~f & A) = f | A, so redirect_flush need not pass
+// through ras_clear and RAS before it reaches the frontend's wide CE fanout
+// (that chain was the SoC's critical path).
+assign redirect_valid_o = redirect_flush | (EX_en & ~ras_hold & ras_predict_hit);
 assign redirect_pc_o    = redirect_flush
     ? (control_mispredict ? control_next_pc : EX_pc_p4_out)
     : ras_predict_pc;
@@ -220,7 +225,7 @@ PipelineCtrl m_PipelineCtrl(
     .EX_en      (EX_en),  .EX_clear  (EX_clear),
     .MEM_en     (MEM_en), .MEM_clear (MEM_clear),
     .WB_en      (WB_en),  .WB_clear  (WB_clear),
-    .ras_clear_o (ras_clear)
+    .ras_clear_o (ras_clear), .ras_hold_o (ras_hold)
 );
 
 wire        ID_pc_valid_out;
@@ -260,7 +265,8 @@ RAS m_RAS(
     .id_valid   (ID_pc_valid_out), .id_inst    (ID_inst_out),
     .id_rd      (decode_rd), .id_rs1     (decode_rs1),
     .id_pc_p4   (ID_pc_p4_out),
-    .predict_valid_o (ras_predict_valid), .predict_pc_o    (ras_predict_pc)
+    .predict_valid_o (ras_predict_valid), .predict_pc_o    (ras_predict_pc),
+    .predict_hit_o   (ras_predict_hit)
 );
 
 // Prediction metadata follows the same enables and clears as the instruction

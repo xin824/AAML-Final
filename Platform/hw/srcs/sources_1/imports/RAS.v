@@ -39,7 +39,10 @@ module RAS #(
     input  wire [31:0] id_pc_p4,
 
     output wire        predict_valid_o,
-    output wire [31:0] predict_pc_o
+    output wire [31:0] predict_pc_o,
+    // A return with a non-empty stack is in ID (predict_valid_o without the
+    // en/clear qualification).
+    output wire        predict_hit_o
 );
 
 localparam PTR_W = $clog2(DEPTH + 1);
@@ -57,7 +60,8 @@ wire is_return = id_valid & is_jalr & rs1_is_link & ~rd_is_link;
 
 wire fire = en & ~clear;
 
-assign predict_valid_o = fire & is_return & (sp != {PTR_W{1'b0}});
+assign predict_hit_o   = is_return & (sp != {PTR_W{1'b0}});
+assign predict_valid_o = fire & predict_hit_o;
 assign predict_pc_o    = stack[sp - 1'b1];
 
 always @(posedge clk or negedge rst_n) begin
