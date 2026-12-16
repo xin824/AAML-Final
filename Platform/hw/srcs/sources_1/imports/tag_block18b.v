@@ -20,17 +20,20 @@
 //////////////////////////////////////////////////////////////////////////////////
 
 
-module tag_block18b(
+module tag_block18b #(
+    parameter TAG_W = 18,
+    parameter IDX_W = 9
+)(
     input clk,
     input write,
-    input [8:0]index,
-    input [17:0]tag_i,
-    output [17:0]tag_o
+    input [IDX_W-1:0]index,
+    input [TAG_W-1:0]tag_i,
+    output [TAG_W-1:0]tag_o
 );
     
     DistributedRAM #(
-        .DATA_WIDTH(18),
-        .ADDR_WIDTH(9)
+        .DATA_WIDTH(TAG_W),
+        .ADDR_WIDTH(IDX_W)
     ) tag_arr (
         .a(index),
         .d(tag_i),

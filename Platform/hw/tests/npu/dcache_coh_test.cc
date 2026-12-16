@@ -25,7 +25,7 @@
 namespace {
 
 constexpr uint32_t kBase = 0x60000000;
-constexpr uint32_t kSize = 96 * 1024;  // 3x the 32 KiB cache: evictions.
+constexpr uint32_t kSize = 384 * 1024;  // 3x the 128 KiB cache: evictions.
 
 void Require(bool ok, const std::string& message) {
   if (!ok) throw std::runtime_error(message);
@@ -184,12 +184,12 @@ class Bench {
   uint32_t RandomAddress(bool job_running) {
     uint32_t addr;
     do {
-      // Mostly a hot 40 KiB window (hits + conflicts), sometimes anywhere,
+      // Mostly a hot 160 KiB window (hits + conflicts), sometimes anywhere,
       // and during a job often the gap lines between Y's rows.
       if (job_running && Chance(40)) {
         addr = focus_lo + (rng() % (focus_hi - focus_lo + 1));
       } else {
-        const uint32_t span = Chance(80) ? 40 * 1024 : kSize;
+        const uint32_t span = Chance(80) ? 160 * 1024 : kSize;
         addr = kBase + rng() % span;
       }
       addr = std::min(addr, kBase + kSize - 4) / 4 * 4;

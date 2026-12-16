@@ -20,17 +20,19 @@
 //////////////////////////////////////////////////////////////////////////////////
 
 
-module lru_1b(
+module lru_1b #(
+    parameter IDX_W = 9
+)(
     input clk,
     input hit,
-    input [8:0]index,
+    input [IDX_W-1:0]index,
     output lru
 );
     wire lru_i = (lru ? 0: 1);
     
     DistributedRAM #(
         .DATA_WIDTH(1),
-        .ADDR_WIDTH(9)
+        .ADDR_WIDTH(IDX_W)
     ) lru_arr (
         .a(index),
         .d(lru_i),

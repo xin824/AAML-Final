@@ -20,12 +20,14 @@
 //////////////////////////////////////////////////////////////////////////////////
 
 
-module data_block32B(
+module data_block32B #(
+    parameter IDX_W = 9
+)(
     input clk,
     input cpu_wr,
     input mem_wr,
     input [3:0]mask,
-    input [8:0]index,
+    input [IDX_W-1:0]index,
     input [2:0]word_offset, 
     input [31:0]cpu_data_i,
     input [255:0]mem_data_i,
@@ -59,7 +61,7 @@ module data_block32B(
     generate
         for (j = 0; j < 8; j = j + 1) begin : ram_bank
             SDPBRAMD #(
-                .ADDR_WIDTH(9)
+                .ADDR_WIDTH(IDX_W)
             ) b (
                 .clk(clk), 
                 .we(wea[j]), 

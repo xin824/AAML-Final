@@ -99,7 +99,7 @@ B 用 CPU D-cache ↔ NPU 的 req/ack 完成以下流程：
 
 C 不呼叫 `cbo_clean()` 或 `cbo_invalidate()`，也不另發 coherence 指令。**直接輪詢和 CPU/NPU 重疊執行用同一套硬體流程。**
 
-v1 實作（B）：NPU 的 `coh_req/op/lo/hi` 與 CPU 的 `coh_ack/err` 是 [NPU.v](./Platform/hw/srcs/NPU.v) 和 [CPU.v](./Platform/hw/srcs/sources_1/imports/CPU.v) 之間的獨立訊號，不經過 AXI。[dcache_npu_arb.v](./Platform/hw/srcs/sources_1/imports/dcache_npu_arb.v) 只在 D-cache 閒置、且 CPU 的 MEM 階段沒有任何記憶體指令在途時，把 cache 交給 NPU。這顆 CPU 發出 load/store 後會繼續執行後面的指令，`START` 可能在前一筆 store 還沒進 cache 時就已執行（slow path 的存取要約 3 個 cycle 才到 cache），所以必須等 MEM 清空，才能保證 `START` 之前的所有 store 都會被 clean 寫回。NPU 使用期間到達的 CPU 請求會暫存，等 NPU 完成後重送，所以 CPU 只會覺得那次存取比較慢。兩種操作都沿用 [dcache_pro.v](./Platform/hw/srcs/sources_1/imports/dcache_pro.v) 原有的 512-set walk，每次約 512 個 cycle 加上 dirty line 的寫回：
+v1 實作（B）：NPU 的 `coh_req/op/lo/hi` 與 CPU 的 `coh_ack/err` 是 [NPU.v](./Platform/hw/srcs/NPU.v) 和 [CPU.v](./Platform/hw/srcs/sources_1/imports/CPU.v) 之間的獨立訊號，不經過 AXI。[dcache_npu_arb.v](./Platform/hw/srcs/sources_1/imports/dcache_npu_arb.v) 只在 D-cache 閒置、且 CPU 的 MEM 階段沒有任何記憶體指令在途時，把 cache 交給 NPU。這顆 CPU 發出 load/store 後會繼續執行後面的指令，`START` 可能在前一筆 store 還沒進 cache 時就已執行（slow path 的存取要約 3 個 cycle 才到 cache），所以必須等 MEM 清空，才能保證 `START` 之前的所有 store 都會被 clean 寫回。NPU 使用期間到達的 CPU 請求會暫存，等 NPU 完成後重送，所以 CPU 只會覺得那次存取比較慢。兩種操作都沿用 [dcache_pro.v](./Platform/hw/srcs/sources_1/imports/dcache_pro.v) 原有的逐 set walk。D-cache 已加大為 128 KiB（2 ways × 2048 sets × 32-byte lines），每次 walk 約 2048 個 cycle 加上 dirty line 的寫回：
 
 - `op=0`：寫回所有 dirty lines，也就是 fence.i 的那一趟。第 1 步只做這一次，就同時涵蓋 descriptor、X、W、Qparams，以及 Y 和共用 line 的其他 bytes。
 - `op=1`：把 `[lo, hi]` 內的 lines 先寫回 dirty 的、再全部 invalidate。第 3 步以 Y 的外框範圍呼叫一次。範圍內不含 Y byte 的間隙 lines（例如交錯的 heads）若被 CPU 合法寫髒，會先寫回再 invalidate，不會遺失。
@@ -108,7 +108,7 @@ walk 寫回失敗時，`STATUS` 回報 `ERROR`，原因碼 4。
 
 ### Cache-line 對齊和 CPU 的記憶體使用規則
 
-現有 D-cache cache line 是 [32 bytes](./Platform/hw/srcs/sources_1/imports/dcache_pro.v#L79)。
+現有 D-cache cache line 是 32 bytes（D-cache 共 128 KiB，見 [dcache_pro.v](./Platform/hw/srcs/sources_1/imports/dcache_pro.v) 的 `IDX_W`）。
 
 - **直接輪詢**：C 在 `START` 後只查 `STATUS`，`DONE` 前不讀寫 Y 覆蓋的 cache lines，也不修改 X、W、descriptor 或 Qparams。Y 不必 32-byte 對齊，可直接用 tensor arena 中的緊密輸出，不另做對齊複製。
 - **重疊執行**：C 必須讓 Y 的起始位址對齊 32 bytes，把整塊 Y 的**配置大小**向上補到 32 bytes 的倍數，並保留末端的補齊空間，不與其他資料共用 cache line。這不是補每一列，也不改 M/N 或 row stride。從 `START` 受理到 `DONE`，CPU 只做不依賴 Y、且不碰 Y 所在 cache lines 的工作；也不覆寫 NPU 正在用的輸入、descriptor 或 Qparams。

@@ -122,7 +122,7 @@ make -C Platform/hw/tests/npu test
   - 驗證方式：先跑一個把 DDR `0x62000000–0x63000000` 填成 `0xFF` 的小程式。修正前的 build 每次都卡住；修正後 5/5 PASS，`Total PASS` 計數也正確。
 - 先前懷疑的「START 緊接 descriptor store 會卡住」是上面這個軟體 bug 造成的誤判，不是 B 的硬體問題。B 在 `7ab870a` 修的是另一個真實的 race（非對齊 store 緊接 `START`）。
 
-**目前效能瓶頸**：A 的 local buffer 每 cycle 只能寫入 1 byte，所以 operator 主要受載入速度限制。例如 FC `(9,125,512)` 約 78k cycles，幾乎等於要載入的 W+X bytes 數。把 `npu_gemm` 的 X/W 寫入埠加寬到每 cycle 4 bytes（和 32-bit AXI 相同），可以直接縮短載入時間，這部分要 A 配合。
+**（已解決）** 原本 A 的 local buffer 每 cycle 只能寫入 1 byte，operator 主要受載入速度限制；Step 9 已改為每 cycle 4 bytes（見下）。
 
 
 **Step 9 優化（2026-12-16，branch `c/step9`）**：每一項單獨上板量測（profiling build，test 0 每種 op 的 cycles），只保留有效的。全部在 host_sim 對原始模型 5 筆 public + 30 筆隨機輸入 BIT-EXACT。
@@ -144,3 +144,21 @@ make -C Platform/hw/tests/npu test
 - 硬體：Verilator `make -C Platform/hw/tests/npu test` 全部 PASS；Vivado post-route WNS +0.265 ns、WHS +0.011 ns；BRAM 68.5%→74.4%，LUT 57.2%。AXI 介面、descriptor、時脈 65 MHz 都沒變。
 - 最終驗證：`make sw_build` 預設 build（`TENSOR_ARENA_SIZE` 改為 16,000,000），先把 DDR 填 `0xFF` 再跑：**5/5 PASS，共 748,630,211 cycles**（每筆約 149.7M）。相比 step 8 的 1,677,175,596 約快 2.24×，相比模板 263.12G 約快 351×。
 - 目前每筆的分布：LAYERNORM 91.6M（61%，CPU，受 32 KB D-cache 限制）、FC 27.2M、SOFTMAX 17.9M、TRANSPOSE 6.4M、ADD 3.9M。
+
+**B：D-cache 加大到 128 KiB（2026-12-17）**：
+
+- 原因：LayerNorm 每個元素要隨機查 3 張 64 KB 的表。板上量測一次 D-cache miss 約 50 cycles；隨機查表在 32 KiB cache 下，64 KB 的表要 39 cycles、128 KB 要 52 cycles，命中時只要 13 cycles。
+- 改動（TA 12/3 允許修改 cache 大小）：
+  - `dcache_pro` 與底下的 way／tag／data／LRU 模組改成以 `IDX_W` 參數化；D-cache 從 2 ways × 512 sets 改為 **2 ways × 2048 sets**（32-byte line 不變，AXI 不變）。
+  - NPU 的 coherence walk 改為逐一掃 2048 個 set，每次約 2k cycles。
+- timing（65 MHz）：
+  - cache 加大後，BRAM 74%→92%，布局變擠，原本就最緊的兩條 CPU 路徑失敗。兩處都用 RTL 修，沒有改 xdc 或 build script：
+    - `redirect_valid_o` 改寫成邏輯等價、但不經過 RAS clear 的形式；
+    - D-cache 的 set index 加 `max_fanout`，縮短到 2048 深 tag LUTRAM 的繞線。
+  - 結果：WNS +0.134 ns、WHS +0.003 ns，0 條違規；BRAM 92.2%、LUT 58.9%。
+- 驗證：
+  - `make -C Platform/hw/tests/npu test` 全部 PASS；`dcache_coh_test.cc` 的記憶體範圍放大到 384 KB，熱區比 cache 大；故意讓 walk 只掃前 512 個 set，測試會失敗。
+  - 上板（同一塊板子、同一份 HEAD 軟體）：baseline **748,181,000** → 128 KiB **681,182,614** cycles（5/5 PASS，兩輪結果相同），**快 8.95%**。
+  - NPU 壓力測試與「非對齊 store 緊接 `START`」race 測試各 48/48 正確；平台測試結果和之前相同（只有已知的 NPU stub check）。
+- 每種 op（test 0，profiling build）：LAYERNORM 91.6M→**78.6M**、TRANSPOSE 6.4M→5.8M，其餘持平。LayerNorm 每個元素的隨機表工作集約 192 KB，仍大於 128 KiB；若 C 改用較小的表組合，讓工作集放得進 128 KiB，還能再省。
+- hold 餘量只剩 +0.003 ns：之後任何 RTL 修改都要重跑 build，確認 WNS／WHS ≥ 0。
