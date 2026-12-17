@@ -21,6 +21,11 @@
 //   4. after the last Y write response, write back + invalidate the D-cache
 //      lines that cover Y's address range, and report DONE only after that
 //      acknowledgement.
+// A LAYERNORM descriptor (flags bit 2, DESIGN.md) runs npu_ln.v in step 3
+// instead: it shares the read DMA, the write DMA and the GEMM's W buffers
+// (which hold its four 64 KB tables), so GEMM and LayerNorm never overlap.
+// A SOFTMAX descriptor (flags bit 4) runs npu_softmax.v the same way; it uses
+// the GEMM's requantization pipeline for its multiplications.
 module npu_dispatch (
     input  wire clk, rst_n,
     input  wire [31:0] rs1, rs2, funct7,
@@ -61,7 +66,8 @@ module npu_dispatch (
     localparam [31:0] ACCEPTED = 0, REJECT_BUSY = 1, BAD_ARG = 2;
     localparam [31:0] BUSY = 1, DONE = 2;
     localparam [31:0] BAD_DESCRIPTOR = 32'h0103, READ_ERROR = 32'h0203,
-                      WRITE_ERROR = 32'h0303, COHERENCE_ERROR = 32'h0403;
+                      WRITE_ERROR = 32'h0303, COHERENCE_ERROR = 32'h0403,
+                      LAYERNORM_ERROR = 32'h0503; // a row's RSQRT is undefined
 
     localparam [2:0] T_IDLE  = 3'd0,
                      T_PRE   = 3'd1, // clean D-cache before any DDR read
@@ -87,6 +93,14 @@ module npu_dispatch (
     wire [31:0] w_rows = transposed_w ? k : n;
     wire [31:0] w_row_bytes = transposed_w ? n : k;
     wire [31:0] q_bytes = per_column_q ? 32'd12 * n : 32'd12;
+    // LAYERNORM job: X/other/Y rows of n bytes, strides 10..12 (other stride 0
+    // = one row for all), small tables at desc[5], big tables 13..19.
+    wire ln_mode = desc[1][2];
+    wire ln_fused = desc[1][3];
+    wire [31:0] ln_nb = desc[8];
+    wire ln_one_other = desc[11] == 0;
+    // SOFTMAX job: X/Y rows of n bytes, strides 10 and 12, tables at desc[5].
+    wire sm_mode = desc[1][4];
 
     function int8_range(input [31:0] value);
         int8_range = $signed(value) >= -128 && $signed(value) <= 127;
@@ -96,7 +110,29 @@ module npu_dispatch (
         offset_range = $signed(value) >= -127 && $signed(value) <= 128;
     endfunction
 
-    wire static_valid =
+    localparam [31:0] TABLE_END = DDR_END - 32'h2_0000; // room for any table
+    function table_ok(input [31:0] a);
+        table_ok = a >= DDR_FIRST && a <= TABLE_END && a[1:0] == 2'b00;
+    endfunction
+    wire ln_static =
+        desc[0] == 1 && desc[1][31:4] == 0 && desc[1][1:0] == 0 && desc[1][2] &&
+        m >= 1 && m <= 125 && n >= 1 && n <= 512 && ln_nb >= 1 && ln_nb <= 256 &&
+        desc[9] == 0 && x_stride >= n && y_stride >= n &&
+        (ln_one_other || w_stride >= n) &&
+        table_ok(desc[5]) && (!ln_fused || table_ok(desc[13])) &&
+        table_ok(desc[14]) && table_ok(desc[15]) && table_ok(desc[16]) &&
+        table_ok(desc[17]) && table_ok(desc[18]) && table_ok(desc[19]) &&
+        desc[20] == 0 && desc[21] == 0 && desc[22] == 0 && desc[23] == 0;
+
+    wire sm_static =
+        desc[0] == 1 && desc[1] == 32'd16 && desc[3] == 0 && table_ok(desc[5]) &&
+        m >= 1 && m <= 32'd65535 && n >= 1 && n <= 256 && desc[8] == 0 && desc[9] == 0 &&
+        x_stride >= n && desc[11] == 0 && y_stride >= n && desc[13] == 0 &&
+        desc[14] == 0 && desc[15] == 0 && desc[16] == 0 && desc[17] == 0 &&
+        desc[18] == 0 && desc[19] == 0 && desc[20] == 0 && desc[21] == 0 &&
+        desc[22] == 0 && desc[23] == 0;
+
+    wire static_valid = sm_mode ? sm_static : ln_mode ? ln_static :
         desc[0] == 1 && desc[1][31:2] == 0 && desc[5][1:0] == 0 &&
         desc[21] == 0 && desc[22] == 0 && desc[23] == 0 &&
         m >= 1 && m <= 125 &&
@@ -108,21 +144,44 @@ module npu_dispatch (
         int8_range(desc[18]) && int8_range(desc[19]) && int8_range(desc[20]) &&
         $signed(desc[19]) <= $signed(desc[20]);
 
-    // DDR range check, one tensor at a time with a shift-add multiplier, so
-    // the 32x32 products do not sit on a single-cycle path. Exact arithmetic:
-    // an invalid descriptor cannot wrap into another address region.
+    // Descriptor check: the static fields, then the DDR range of one tensor at
+    // a time with a shift-add multiplier, so the 32x32 products do not sit on a
+    // single-cycle path (the sum and its comparison have a cycle each as well).
+    // Exact arithmetic: an invalid descriptor cannot wrap into another address
+    // region.
     // Range end = base + (rows-1)*row_stride + (count-1)*batch_stride + row_bytes.
+    localparam [2:0] CK_FIELDS = 3'd0, CK_VERDICT = 3'd1, CK_LOAD = 3'd2, CK_MUL = 3'd3,
+                     CK_END = 3'd4, CK_RANGE = 3'd5;
+    reg [2:0] chk_step;
+    reg fields_ok;
     reg [1:0] chk_tensor;   // 0 X, 1 W, 2 Y, 3 Q
     reg chk_term;           // 0 row term, 1 batch term
-    reg chk_load;
-    reg [65:0] chk_sum;
+    reg [65:0] chk_sum, chk_end;
+    reg chk_low;            // base below the DDR region
     reg [63:0] mul_acc, mul_a;
     reg [31:0] mul_b;
     reg [31:0] y_last;      // Last byte address of Y's bounding range.
 
     reg [31:0] t_base, t_rows, t_rstride, t_bytes, t_bstride, t_count;
     always @* begin
-        case (chk_tensor)
+        if (sm_mode) case (chk_tensor)
+            2'd2: begin t_base = desc[4]; t_rows = m; t_rstride = y_stride;
+                        t_bytes = n; t_bstride = 0; t_count = 1; end
+            2'd3: begin t_base = desc[5]; t_rows = 1; t_rstride = 0;
+                        t_bytes = 32'd2304; t_bstride = 0; t_count = 1; end
+            default: begin t_base = desc[2]; t_rows = m; t_rstride = x_stride;
+                        t_bytes = n; t_bstride = 0; t_count = 1; end
+        endcase else if (ln_mode) case (chk_tensor)
+            2'd0: begin t_base = desc[2]; t_rows = m; t_rstride = x_stride;
+                        t_bytes = n; t_bstride = 0; t_count = 1; end
+            2'd1: begin t_base = ln_fused ? desc[3] : desc[2];
+                        t_rows = ln_one_other ? 32'd1 : m; t_rstride = w_stride;
+                        t_bytes = n; t_bstride = 0; t_count = 1; end
+            2'd2: begin t_base = desc[4]; t_rows = m; t_rstride = y_stride;
+                        t_bytes = n; t_bstride = 0; t_count = 1; end
+            default: begin t_base = desc[5]; t_rows = 1; t_rstride = 0;
+                        t_bytes = 32'd2560 + n; t_bstride = 0; t_count = 1; end
+        endcase else case (chk_tensor)
             2'd0: begin t_base = desc[2]; t_rows = m; t_rstride = x_stride;
                         t_bytes = k; t_bstride = x_bstride; t_count = batches; end
             2'd1: begin t_base = desc[3]; t_rows = w_rows; t_rstride = w_stride;
@@ -133,13 +192,33 @@ module npu_dispatch (
                         t_bytes = q_bytes; t_bstride = 0; t_count = 1; end
         endcase
     end
-    wire [65:0] chk_end = {34'b0, t_base} + chk_sum + {2'b0, mul_acc} + {34'b0, t_bytes};
-    wire chk_ok = t_base >= DDR_FIRST && chk_end <= {34'b0, DDR_END};
 
     // ------------------------------------------------------------ DMA engines
     wire run = state == T_RUN;
     wire abort = state == T_DRAIN;
     wire start_job;
+    wire ln_run = run && ln_mode;
+    wire sm_run = run && sm_mode;
+
+    reg ln_start, ln_finished;
+    wire ln_idle, ln_done, ln_error;
+    wire ln_cmd_valid, ln_rd_ready, ln_tw_valid, ln_tw_slot, ln_lk_en, ln_seg_valid;
+    wire [31:0] ln_cmd_addr, ln_tw_data, ln_seg_addr;
+    wire [15:0] ln_cmd_len, ln_idx0, ln_idx1, ln_idx2, ln_idx3;
+    wire [5:0] ln_tw_col;
+    wire [10:0] ln_tw_k;
+    wire [2:0] ln_tw_cnt;
+    wire [4:0] ln_seg_len;
+    wire [127:0] ln_seg_data;
+    wire [7:0] ln_data0, ln_data1, ln_data2, ln_data3;
+
+    reg sm_start;
+    wire sm_idle, sm_done, sm_cmd_valid, sm_rd_ready, sm_seg_valid;
+    wire sm_rq_valid, sm_rq_ready, sm_rq_take;
+    wire [31:0] sm_cmd_addr, sm_rq_a, sm_rq_b, sm_seg_addr, result_value;
+    wire [15:0] sm_cmd_len;
+    wire [4:0] sm_rq_shift, sm_seg_len;
+    wire [127:0] sm_seg_data;
 
     wire rd_cmd_ready, rd_out_valid, rd_out_last, rd_quiet, rd_error;
     wire [7:0] rd_byte;
@@ -171,8 +250,11 @@ module npu_dispatch (
 
     npu_axi_wr writer (
         .clk(clk), .rst_n(rst_n), .clear(start_job), .abort(abort),
-        .seg_valid(seg_pending), .seg_ready(seg_ready), .seg_addr(seg_addr),
-        .seg_len(seg_len), .seg_data(seg_data),
+        .seg_valid(ln_run ? ln_seg_valid : sm_run ? sm_seg_valid : seg_pending),
+        .seg_ready(seg_ready),
+        .seg_addr(ln_run ? ln_seg_addr : sm_run ? sm_seg_addr : seg_addr),
+        .seg_len(ln_run ? ln_seg_len : sm_run ? sm_seg_len : seg_len),
+        .seg_data(ln_run ? ln_seg_data : sm_run ? sm_seg_data : seg_data),
         .idle(wr_idle), .error(wr_error),
         .awaddr(awaddr), .awlen(awlen), .awvalid(awvalid), .awready(awready),
         .wdata(wdata), .wstrb(wstrb), .wlast(wlast), .wvalid(wvalid), .wready(wready),
@@ -245,8 +327,14 @@ module npu_dispatch (
             rd_cmd_len = 16'd96;
             rd_cmd_word = 1'b1;
         end else begin
-            rd_cmd_valid = g_valid;
-            if (!pick_w) begin
+            rd_cmd_valid = ln_run ? ln_cmd_valid : sm_run ? sm_cmd_valid : g_valid;
+            if (ln_run) begin
+                rd_cmd_addr = ln_cmd_addr;
+                rd_cmd_len = ln_cmd_len;
+            end else if (sm_run) begin
+                rd_cmd_addr = sm_cmd_addr;
+                rd_cmd_len = sm_cmd_len;
+            end else if (!pick_w) begin
                 g_tag_type = TAG_X;
                 g_tag_slot = g_xseq[0];
                 g_tag_last = x_last_row;
@@ -281,6 +369,8 @@ module npu_dispatch (
 
     always @* begin
         if (state == T_DESC) rd_out_ready = 1'b1;
+        else if (ln_run) rd_out_ready = ln_rd_ready;
+        else if (sm_run) rd_out_ready = sm_rd_ready;
         else if (!sink_on) rd_out_ready = 1'b0;
         else case (s_type)
             TAG_W: rd_out_ready = w_ready;
@@ -292,7 +382,8 @@ module npu_dispatch (
     // X rows and untransposed W rows go to one bank at consecutive k: take
     // up to 4 bytes per cycle.  Transposed W spreads a span over the column
     // banks and stays at one byte per cycle.
-    assign rd_multi = sink_on && (s_type == TAG_X || (s_type == TAG_W && !transposed_w));
+    assign rd_multi = ln_run || sm_run ||
+                      (sink_on && (s_type == TAG_X || (s_type == TAG_W && !transposed_w)));
 
     // ------------------------------------------------------------ compute
     // Tiles are handed to the engine as soon as it is idle; the engine streams
@@ -343,9 +434,10 @@ module npu_dispatch (
         .x_valid(s_fire && s_type == TAG_X), .x_slot(s_slot),
         .x_row(s_row[2:0]), .x_k(s_idx[10:0]), .x_data(rd_pack), .x_cnt(rd_cnt),
         .x_ready(x_ready),
-        .w_valid(s_fire && s_type == TAG_W), .w_slot(s_slot),
-        .w_col(transposed_w ? s_idx[5:0] : s_row[5:0]),
-        .w_k(transposed_w ? s_row[10:0] : s_idx[10:0]),
+        .w_valid(ln_run ? ln_tw_valid : s_fire && s_type == TAG_W),
+        .w_slot(ln_run ? ln_tw_slot : s_slot),
+        .w_col(ln_run ? ln_tw_col : transposed_w ? s_idx[5:0] : s_row[5:0]),
+        .w_k(ln_run ? ln_tw_k : transposed_w ? s_row[10:0] : s_idx[10:0]),
         .w_data(rd_pack), .w_cnt(rd_cnt), .w_ready(w_ready),
         .q_valid(sink_on && s_type == TAG_Q && rd_out_valid && q_word == 2 && q_good),
         .q_slot(s_slot), .q_col(q_col), .q_bias(q_bias), .q_mult(q_mult),
@@ -356,9 +448,53 @@ module npu_dispatch (
         .tile_x_offset(desc[16][8:0]), .tile_w_offset(desc[17][8:0]),
         .tile_zero_point(desc[18]), .tile_min(desc[19]), .tile_max(desc[20]),
         .tile_ready(tile_ready), .tile_done(tile_done),
-        .result_valid(result_valid), .result_ready(result_ready),
+        .result_valid(result_valid), .result_ready(sm_run ? sm_rq_take : result_ready),
         .result_row(result_row), .result_col(result_col), .result_data(result_data),
-        .result_acc(), .result_biased()
+        .result_acc(), .result_biased(),
+        .ln_mode(ln_run), .lk_en(ln_lk_en),
+        .lk_idx0(ln_idx0), .lk_idx1(ln_idx1), .lk_idx2(ln_idx2), .lk_idx3(ln_idx3),
+        .lk_data0(ln_data0), .lk_data1(ln_data1), .lk_data2(ln_data2), .lk_data3(ln_data3),
+        .ext_mode(sm_run), .ext_valid(sm_rq_valid), .ext_ready(sm_rq_ready),
+        .ext_a(sm_rq_a), .ext_b(sm_rq_b), .ext_shift(sm_rq_shift),
+        .result_value(result_value)
+    );
+
+    npu_softmax softmax (
+        .clk(clk), .rst_n(rst_n), .start(sm_start), .abort(abort),
+        .idle(sm_idle), .done(sm_done),
+        .x_addr(desc[2]), .y_addr(desc[4]), .tab_addr(desc[5]), .rows(m), .n(n),
+        .x_stride(x_stride), .y_stride(y_stride),
+        .rd_cmd_valid(sm_cmd_valid), .rd_cmd_ready(rd_cmd_ready && sm_run),
+        .rd_cmd_addr(sm_cmd_addr), .rd_cmd_len(sm_cmd_len),
+        .rd_valid(rd_out_valid && sm_run), .rd_ready(sm_rd_ready),
+        .rd_cnt(rd_cnt), .rd_pack(rd_pack), .rd_last(rd_out_last),
+        .rq_valid(sm_rq_valid), .rq_ready(sm_rq_ready), .rq_a(sm_rq_a), .rq_b(sm_rq_b),
+        .rq_shift(sm_rq_shift), .rq_out_valid(result_valid && sm_run),
+        .rq_out_ready(sm_rq_take), .rq_out(result_value), .rq_out_byte(result_data),
+        .seg_valid(sm_seg_valid), .seg_ready(seg_ready && sm_run),
+        .seg_addr(sm_seg_addr), .seg_len(sm_seg_len), .seg_data(sm_seg_data)
+    );
+
+    npu_ln layernorm (
+        .clk(clk), .rst_n(rst_n), .start(ln_start), .abort(abort),
+        .idle(ln_idle), .done(ln_done), .error(ln_error),
+        .fused(ln_fused), .x_addr(desc[2]), .o_addr(desc[3]), .y_addr(desc[4]),
+        .small_addr(desc[5]), .rows(m), .n(n), .nb(ln_nb),
+        .x_stride(x_stride), .o_stride(w_stride), .y_stride(y_stride),
+        .addx_addr(desc[13]), .subtab_addr(desc[14]), .mul_addr(desc[15]),
+        .addtab_addr(desc[16]), .sqall_addr(desc[17]), .t127_addr(desc[18]),
+        .t129_addr(desc[19]),
+        .rd_cmd_valid(ln_cmd_valid), .rd_cmd_ready(rd_cmd_ready),
+        .rd_cmd_addr(ln_cmd_addr), .rd_cmd_len(ln_cmd_len),
+        .rd_valid(rd_out_valid && ln_run), .rd_ready(ln_rd_ready),
+        .rd_cnt(rd_cnt), .rd_pack(rd_pack), .rd_last(rd_out_last),
+        .tw_valid(ln_tw_valid), .tw_slot(ln_tw_slot), .tw_col(ln_tw_col),
+        .tw_k(ln_tw_k), .tw_data(ln_tw_data), .tw_cnt(ln_tw_cnt), .tw_ready(w_ready),
+        .lk_en(ln_lk_en), .lk_idx0(ln_idx0), .lk_idx1(ln_idx1), .lk_idx2(ln_idx2),
+        .lk_idx3(ln_idx3), .lk_data0(ln_data0), .lk_data1(ln_data1),
+        .lk_data2(ln_data2), .lk_data3(ln_data3),
+        .seg_valid(ln_seg_valid), .seg_ready(seg_ready && ln_run),
+        .seg_addr(ln_seg_addr), .seg_len(ln_seg_len), .seg_data(ln_seg_data)
     );
 
     reg [127:0] row_next;
@@ -368,9 +504,11 @@ module npu_dispatch (
     end
 
     // ------------------------------------------------------------ control
-    wire run_error = rd_error || wr_error || q_bad;
-    wire [31:0] run_error_code = rd_error ? READ_ERROR : wr_error ? WRITE_ERROR : BAD_DESCRIPTOR;
-    wire run_finished = c_state == C_DONE && !seg_pending && wr_idle && rd_quiet;
+    wire run_error = rd_error || wr_error || q_bad || (ln_done && ln_error);
+    wire [31:0] run_error_code = rd_error ? READ_ERROR : wr_error ? WRITE_ERROR :
+                                 q_bad ? BAD_DESCRIPTOR : LAYERNORM_ERROR;
+    wire run_finished = (ln_mode || sm_mode ? ln_finished : c_state == C_DONE && !seg_pending) &&
+                        wr_idle && rd_quiet;
     wire start_ok = rs2 == 96 && rs1[1:0] == 0 && rs1 >= DDR_FIRST && rs1 <= DDR_END - 96;
     assign start_job = cmd_valid && funct3 == 3 && funct7 == 0 && state == T_IDLE && start_ok;
 
@@ -388,9 +526,16 @@ module npu_dispatch (
             tag_rd <= 0;
             c_state <= C_DONE;
             ctx_count <= 0;
+            ln_start <= 1'b0;
+            sm_start <= 1'b0;
+            ln_finished <= 1'b0;
             w_phase <= WP_DONE;
             x_run <= 0;
         end else begin
+            ln_start <= 1'b0;
+            sm_start <= 1'b0;
+            if ((ln_done && !ln_error) || sm_done) ln_finished <= 1'b1;
+
             // ---------------- CPU instructions: reply next cycle.
             cmd_done <= cmd_valid;
             if (cmd_valid) begin
@@ -585,44 +730,61 @@ module npu_dispatch (
                         if (rd_out_last) begin
                             chk_tensor <= 0;
                             chk_term <= 0;
-                            chk_load <= 1;
+                            chk_step <= CK_FIELDS;
                             chk_sum <= 0;
                             state <= T_CHECK;
                         end
                     end
                 end
-                T_CHECK: if (!static_valid) begin
+                T_CHECK: case (chk_step)
+                CK_FIELDS: begin
+                    fields_ok <= static_valid;
+                    chk_step <= CK_VERDICT;
+                end
+                CK_VERDICT: if (fields_ok) chk_step <= CK_LOAD;
+                else begin
                     job_status <= BAD_DESCRIPTOR;
                     state <= T_IDLE;
-                end else if (chk_load) begin
+                end
+                CK_LOAD: begin
                     mul_acc <= 0;
                     mul_a <= {32'b0, chk_term ? t_count - 1 : t_rows - 1};
                     mul_b <= chk_term ? t_bstride : t_rstride;
-                    chk_load <= 0;
-                end else if (mul_b != 0) begin
+                    chk_step <= CK_MUL;
+                end
+                CK_MUL: if (mul_b != 0) begin
                     if (mul_b[0]) mul_acc <= mul_acc + mul_a;
                     mul_a <= mul_a << 1;
                     mul_b <= mul_b >> 1;
-                end else if (!chk_term) begin
+                end else begin
                     chk_sum <= chk_sum + {2'b0, mul_acc};
                     chk_term <= 1;
-                    chk_load <= 1;
-                end else if (!chk_ok) begin
+                    chk_step <= chk_term ? CK_END : CK_LOAD;
+                end
+                CK_END: begin
+                    chk_end <= {34'b0, t_base} + chk_sum + {34'b0, t_bytes};
+                    chk_low <= t_base < DDR_FIRST;
+                    chk_step <= CK_RANGE;
+                end
+                default: if (chk_low || chk_end > {34'b0, DDR_END}) begin  // CK_RANGE
                     job_status <= BAD_DESCRIPTOR;
                     state <= T_IDLE;
                 end else begin
                     if (chk_tensor == 2'd2) y_last <= chk_end[31:0] - 32'd1;
                     chk_sum <= 0;
                     chk_term <= 0;
-                    chk_load <= 1;
+                    chk_step <= CK_LOAD;
                     chk_tensor <= chk_tensor + 2'd1;
                     if (chk_tensor == 2'd3) begin
                         y_touched <= 1;
-                        w_phase <= WP_W;
+                        ln_start <= ln_mode;
+                        sm_start <= sm_mode;
+                        ln_finished <= 1'b0;
+                        w_phase <= ln_mode || sm_mode ? WP_DONE : WP_W;
                         w_batch <= 0; w_slab <= 0; w_row <= 0;
                         w_wb <= desc[3]; w_slab_ptr <= desc[3]; w_row_ptr <= desc[3];
                         w_q_ptr <= desc[5];
-                        x_run <= 1;
+                        x_run <= !ln_mode && !sm_mode;
                         x_batch <= 0; x_slab <= 0; x_stripe <= 0; x_row <= 0;
                         x_xb <= desc[2]; x_stripe_ptr <= desc[2]; x_row_ptr <= desc[2];
                         g_wseq <= 0; g_xseq <= 0;
@@ -631,12 +793,13 @@ module npu_dispatch (
                         c_xseq <= 0; c_wseq <= 0; x_rel_pending <= 0;
                         ctx_rd <= 0; ctx_wr <= 0; ctx_count <= 0;
                         s_idx <= 0; q_word <= 0; q_col <= 0;
-                        c_state <= C_WAIT;
+                        c_state <= ln_mode || sm_mode ? C_DONE : C_WAIT;
                         c_batch <= 0; c_slab <= 0; c_stripe <= 0; c_group <= 0;
                         c_yb <= desc[4]; c_ystripe_ptr <= desc[4];
                         state <= T_RUN;
                     end
                 end
+                endcase
                 T_RUN: if (run_error) begin
                     err_code <= run_error_code;
                     state <= T_DRAIN;
@@ -647,7 +810,7 @@ module npu_dispatch (
                     coh_hi <= y_last;
                     state <= T_POST;
                 end
-                T_DRAIN: if (c_state == C_DONE && wr_idle && rd_quiet) begin
+                T_DRAIN: if (c_state == C_DONE && ln_idle && sm_idle && wr_idle && rd_quiet) begin
                     if (y_touched) begin
                         coh_req <= 1;
                         coh_op <= 1;

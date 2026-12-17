@@ -48,7 +48,27 @@ module npu_gemm (
     output wire [2:0] result_row,
     output wire [3:0] result_col,
     output wire signed [7:0] result_data,
-    output wire signed [31:0] result_acc, result_biased
+    output wire signed [31:0] result_acc, result_biased,
+
+    // LayerNorm table lookups (npu_ln.v), only while no tile runs: ln_mode
+    // gives the W buffers' read side to four independent 64 KB tables.
+    // Byte o of table T is stored at slot o[15], w_col {o[14:13], T, o[12:11]},
+    // w_k o[10:0], so table T owns banks 4T..4T+3 and every table answers one
+    // lookup per cycle. lk_dataT belongs to the lk_idxT of two cycles before;
+    // everything holds while lk_en is low.
+    input  wire ln_mode, lk_en,
+    input  wire [15:0] lk_idx0, lk_idx1, lk_idx2, lk_idx3,
+    output wire [7:0] lk_data0, lk_data1, lk_data2, lk_data3,
+
+    // Softmax engine (npu_softmax.v), only while no tile runs: ext_mode feeds
+    // the requantization pipeline with ext_a * ext_b instead of the sums, and
+    // result_value = RoundingDivideByPOT(SRDHM(ext_a, ext_b), ext_shift) - 128
+    // comes out with result_valid/result_ready (result_data: clamped to int8).
+    input  wire ext_mode, ext_valid,
+    output wire ext_ready,
+    input  wire signed [31:0] ext_a, ext_b,
+    input  wire [4:0] ext_shift,
+    output wire signed [31:0] result_value
 );
     localparam integer ROWS = 8;
     localparam integer COLS = 16;
@@ -104,6 +124,16 @@ module npu_gemm (
     genvar r, c, l;
     reg [1:0] read_lane;
     always @(posedge clk) if (issue) read_lane <= issue_k[1:0];
+    wire [15:0] lk_idx [0:3];
+    assign lk_idx[0] = lk_idx0;
+    assign lk_idx[1] = lk_idx1;
+    assign lk_idx[2] = lk_idx2;
+    assign lk_idx[3] = lk_idx3;
+    reg [1:0] w_lane [0:3];     // W byte lane per bank group (= per table)
+    integer tl;
+    always @(posedge clk) if (ln_mode ? lk_en : issue)
+        for (tl = 0; tl < 4; tl = tl + 1)
+            w_lane[tl] <= ln_mode ? lk_idx[tl][1:0] : issue_k[1:0];
     generate
     for (r = 0; r < ROWS; r = r + 1) begin : gen_x_bank
         wire [7:0] lane_data [0:3];
@@ -125,7 +155,11 @@ module npu_gemm (
     end
     for (c = 0; c < COLS; c = c + 1) begin : gen_w_bank
         wire [7:0] lane_data [0:3];
-        assign w_read[c] = lane_data[read_lane];
+        assign w_read[c] = lane_data[w_lane[c[3:2]]];
+        wire [15:0] o = lk_idx[c[3:2]];
+        wire w_en = ln_mode ? lk_en : issue;
+        wire [11:0] w_at = ln_mode ? {o[15:13], o[10:2]}
+                                   : {active_w_slot, active_group, issue_k[10:2]};
         for (l = 0; l < 4; l = l + 1) begin : gen_lane
             localparam [1:0] LANE = l;
             (* ram_style = "block" *) reg [7:0] mem [0:4095];
@@ -136,12 +170,30 @@ module npu_gemm (
             always @(posedge clk) begin
                 if (w_valid && w_ready && w_col[3:0] == c && {1'b0, off} < w_cnt)
                     mem[{w_slot, w_col[5:4], at[10:2]}] <= w_data[8 * off +: 8];
-                if (issue)
-                    read_data <= mem[{active_w_slot, active_group, issue_k[10:2]}];
+                if (w_en) read_data <= mem[w_at];
             end
         end
     end
     endgenerate
+
+    // Lookup data: lane by w_lane, bank of the table by the registered index.
+    genvar t;
+    generate
+    for (t = 0; t < 4; t = t + 1) begin : gen_lookup
+        reg [1:0] bank;
+        reg [7:0] data;
+        wire [7:0] b0 = w_read[4 * t], b1 = w_read[4 * t + 1],
+                   b2 = w_read[4 * t + 2], b3 = w_read[4 * t + 3];
+        always @(posedge clk) if (lk_en) begin
+            bank <= lk_idx[t][12:11];
+            data <= bank[1] ? (bank[0] ? b3 : b2) : (bank[0] ? b1 : b0);
+        end
+    end
+    endgenerate
+    assign lk_data0 = gen_lookup[0].data;
+    assign lk_data1 = gen_lookup[1].data;
+    assign lk_data2 = gen_lookup[2].data;
+    assign lk_data3 = gen_lookup[3].data;
 
     // Operand validity travels with each centered operand. Skew makes X[r,k]
     // and W[c,k] arrive at PE(r,c) together, without feeding padded K bytes.
@@ -209,9 +261,17 @@ module npu_gemm (
     reg signed [31:0] biased [1:STAGES-1];
 
     wire advance = !result_valid || result_ready;
-    wire select_result = o_active;
+    wire select_result = o_active;          // never in ext_mode
     wire last_result = {1'b0, o_row} + 4'd1 == o_m &&
                        {1'b0, o_col} + 5'd1 == o_n;
+    assign ext_ready = advance;
+    assign result_value = with_offset;
+    reg signed [31:0] ext_b_q;
+    reg [4:0] ext_shift_q;
+    always @(posedge clk) if (advance) begin
+        ext_b_q <= ext_b;
+        ext_shift_q <= ext_shift;
+    end
     wire [5:0] q_index = o_shared ? 6'b0 : {o_group, o_col};
 
     always @(posedge clk) begin
@@ -236,10 +296,10 @@ module npu_gemm (
     integer stage, rr, cc;
     always @(posedge clk) begin
         if (advance) begin
-            raw[0] <= hold[o_row][o_col];
-            biased[1] <= raw[0] + bias_read;
-            mult_bias <= mult_read;
-            mult_shift <= shift_read;
+            raw[0] <= ext_mode ? ext_a : hold[o_row][o_col];
+            biased[1] <= raw[0] + (ext_mode ? 32'sd0 : bias_read);
+            mult_bias <= ext_mode ? ext_b_q : mult_read;
+            mult_shift <= ext_mode ? -$signed({27'b0, ext_shift_q}) : shift_read;
             mult_ready <= mult_bias;
             mult_left <= mult_shift > 0 ? biased[1] <<< mult_shift[4:0] : biased[1];
             right_left <= mult_shift < 0 ? -mult_shift[4:0] : 5'b0;
@@ -283,8 +343,13 @@ module npu_gemm (
         end else begin
             bram_valid <= issue;
             tile_done <= 0;
+            if (ext_mode) begin
+                o_zero_point <= -32'sd128;
+                o_min <= -32'sd128;
+                o_max <= 32'sd127;
+            end
             if (advance) begin
-                y_valid <= {y_valid[STAGES-2:0], select_result};
+                y_valid <= {y_valid[STAGES-2:0], ext_mode ? ext_valid : select_result};
                 y_last <= {y_last[STAGES-2:0], select_result && last_result};
             end
             if (result_valid && result_ready && y_last[STAGES-1]) tile_done <= 1;

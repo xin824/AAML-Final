@@ -29,7 +29,8 @@ $(OUT)/gemm/Vnpu_gemm: $(RTL)/npu_gemm.v gemm_test.cc fixtures.h $(REF) Makefile
 	$(VERILATOR) $(SIM_FLAGS) --Mdir $(OUT)/gemm --top-module npu_gemm \
 		$(RTL)/npu_gemm.v $(CURDIR)/gemm_test.cc $(REF)
 
-NPU_RTL := $(RTL)/NPU.v $(RTL)/npu_dispatch.v $(RTL)/npu_axi_rd.v $(RTL)/npu_axi_wr.v $(RTL)/npu_gemm.v
+NPU_RTL := $(RTL)/NPU.v $(RTL)/npu_dispatch.v $(RTL)/npu_axi_rd.v $(RTL)/npu_axi_wr.v $(RTL)/npu_gemm.v \
+           $(RTL)/npu_ln.v $(RTL)/npu_softmax.v
 COH_RTL := $(RTL)/sources_1/imports/dcache_npu_arb.v $(RTL)/sources_1/imports/dcache_pro.v \
 	$(RTL)/sources_1/imports/lru_1b.v $(RTL)/sources_1/imports/way_32Bx512.v \
 	$(RTL)/sources_1/imports/tag_block18b.v $(RTL)/sources_1/imports/data_block32B.v \

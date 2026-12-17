@@ -10,6 +10,7 @@
 #include <cstring>
 #include <deque>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <optional>
 #include <random>
@@ -17,6 +18,9 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+#include "tensorflow/lite/kernels/internal/quantization_util.h"
+#include "tensorflow/lite/kernels/internal/reference/softmax.h"
 
 namespace {
 
@@ -28,7 +32,7 @@ constexpr uint32_t kLine = 32;
 constexpr uint32_t kAccepted = 0, kRejectBusy = 1, kBadArg = 2;
 constexpr uint32_t kIdle = 0, kBusy = 1, kDone = 2;
 constexpr uint32_t kBadDescriptor = 0x0103, kReadError = 0x0203, kWriteError = 0x0303,
-                   kCoherenceError = 0x0403;
+                   kCoherenceError = 0x0403, kLayerNormError = 0x0503;
 
 void Require(bool ok, const std::string& message) {
   if (!ok) throw std::runtime_error(message);
@@ -45,6 +49,7 @@ class Sim {
   int bursts_read = 0, bursts_written = 0;
   bool allow_reads = true, allow_b = true, hold_coherence = false;
   bool inject_write_error = false, malformed_read = false;
+  bool slow_writes = false;  // AW/W ready rarely: back-pressure on result rows
   std::optional<uint32_t> inject_read_error;
   std::optional<int> inject_coherence_error;  // Fail the next request with this op.
   int coherence_delay = 5;
@@ -183,8 +188,8 @@ class Sim {
 
   void DriveInputs() {
     dut.M_AXI_ARREADY = allow_reads && Chance(55);
-    dut.M_AXI_AWREADY = Chance(50);
-    dut.M_AXI_WREADY = Chance(70);
+    dut.M_AXI_AWREADY = Chance(slow_writes ? 8 : 50);
+    dut.M_AXI_WREADY = Chance(slow_writes ? 8 : 70);
 
     // R: the oldest burst, beat by beat; once presented, held until accepted.
     if (!r_presented && !reads_in_flight.empty() && reads_in_flight.front().due <= cycle)
@@ -489,6 +494,258 @@ void Run(Sim& sim, const Fixture& f, const Layout& l, const std::string& name) {
   std::cout << "    " << sim.cycle - begin << " cycles\n";
 }
 
+// ---- LAYERNORM descriptor (flags bit 2; npu_ln.v). The engine only looks up
+// tables, so random tables and rows check every index path bit by bit.
+struct LnLayout {
+  uint32_t desc = kDesc;
+  uint32_t x = kDdr + 0x1000, o = kDdr + 0x12000, y = kDdr + 0xd0000;
+  uint32_t small = kDdr + 0xc0700, addx = kDdr + 0x40004, subtab = kDdr + 0x50108,
+           mul = kDdr + 0x6020c, addtab = kDdr + 0x70310, sqall = kDdr + 0x80414,
+           t129 = kDdr + 0x90518, t127 = kDdr + 0xa061c;
+  int rows = 9, n = 512, nb = 256;
+  uint32_t x_stride = 512, o_stride = 512, y_stride = 512;  // o_stride 0: one row
+  bool fused = true;
+  int undefined_row = -1;  // this row's variance has rsqok = 0
+};
+
+struct LnTables {
+  std::vector<uint8_t> addx, subtab, mul, addtab, sqall, t127, t129, rsqtab, rsqok, idx;
+  std::vector<int32_t> thr1, thr2;
+};
+
+int8_t S8(uint8_t v) { return int8_t(v); }
+
+// kernel aaml_layernorm.cc MeanFast: largest i with thr[i] <= sum.
+int ThresholdIndex(const std::vector<int32_t>& thr, int32_t sum) {
+  int i = 0;
+  for (int step = 128; step > 0; step >>= 1)
+    if (thr[i + step] <= sum) i += step;
+  return i;
+}
+
+Job StageLn(Sim& sim, const LnLayout& l, LnTables& t, uint32_t seed) {
+  std::mt19937 rng(seed);
+  const auto byte = [&] { return uint8_t(rng()); };
+  for (uint32_t i = 0; i < kDdrSize; ++i) sim.ddr[i] = Canary(i, seed);
+  sim.writes.assign(sim.writes.size(), 0);
+  sim.reads.assign(sim.reads.size(), 0);
+  sim.cache.clear();
+  std::vector<uint8_t> owner(kDdrSize);
+  const auto put = [&](uint32_t addr, uint8_t value, uint8_t who) {
+    Require(owner.at(addr - kDdr) == 0 || owner[addr - kDdr] == who, "LN layout overlap");
+    owner[addr - kDdr] = who;
+    sim.Put(addr, value);
+  };
+  const auto table = [&](std::vector<uint8_t>& v, size_t size, uint32_t at, uint8_t who) {
+    v.resize(size);
+    for (size_t i = 0; i < size; ++i) put(at + i, v[i], who);
+  };
+
+  // Structured tables keep row sums spread over the thresholds.
+  t.addx.resize(65536);
+  for (int a = 0; a < 256; ++a)
+    for (int b = 0; b < 256; ++b)
+      t.addx[a * 256 + b] = uint8_t(std::clamp((a - 128) + (b - 128) / 2 + int(rng() % 5) - 2, -128, 127));
+  t.sqall.resize(65536);
+  for (int m = 0; m < 256; ++m)
+    for (int x = 0; x < 256; ++x)
+      t.sqall[m * 256 + x] = uint8_t(std::clamp(std::abs(x - m) - 128 + int(rng() % 3), -128, 127));
+  for (auto* v : {&t.subtab, &t.mul, &t.addtab, &t.t129}) v->resize(65536);
+  t.subtab.resize(l.nb * 256);
+  t.t127.resize(256 * l.n);
+  t.rsqtab.resize(256);
+  t.rsqok.assign(256, 1);
+  t.idx.resize(l.n);
+  for (auto* v : {&t.subtab, &t.mul, &t.addtab, &t.t129, &t.t127, &t.rsqtab})
+    for (auto& b : *v) b = byte();
+  for (auto& b : t.idx) b = uint8_t(rng() % l.nb);
+  const auto thresholds = [&](int lo, int hi) {
+    std::vector<int32_t> thr(256);
+    for (auto& v : thr) v = lo + int(rng() % uint32_t(hi - lo + 1));
+    std::sort(thr.begin(), thr.end());
+    thr[0] = std::numeric_limits<int32_t>::min();
+    for (int i = 250; i < 256; ++i) thr[i] = std::numeric_limits<int32_t>::max();
+    return thr;
+  };
+  t.thr1 = thresholds(-70000, 70000);
+  t.thr2 = thresholds(-66000, 20000);
+
+  // Rows: biased noise; every fourth row repeats the previous one (row caches).
+  std::vector<uint8_t> x(l.rows * l.n), o(l.rows * l.n), y(l.rows * l.n);
+  const bool one_other = l.o_stride == 0;
+  for (int r = 0; r < l.rows; ++r) {
+    const int bx = int(rng() % 200) - 100, bo = int(rng() % 200) - 100;
+    for (int c = 0; c < l.n; ++c) {
+      x[r * l.n + c] = r % 4 == 3 ? x[(r - 1) * l.n + c]
+                                  : uint8_t(std::clamp(bx + int(rng() % 41) - 20, -128, 127));
+      o[r * l.n + c] = r % 4 == 3 || (one_other && r > 0) ? o[(r - 1) * l.n + c]
+                                  : uint8_t(std::clamp(bo + int(rng() % 41) - 20, -128, 127));
+      put(l.x + r * l.x_stride + c, x[r * l.n + c], 2);
+      if (l.fused) put(l.o + r * l.o_stride + c, o[r * l.n + c], 3);
+    }
+  }
+  // Reference: the kernel's arithmetic, row by row.
+  for (int r = 0; r < l.rows; ++r) {
+    std::vector<uint8_t> row(l.n);
+    int32_t sum = 0, sum2 = 0;
+    for (int c = 0; c < l.n; ++c) {
+      const uint8_t a = x[r * l.n + c], b = o[r * l.n + c];
+      row[c] = l.fused ? t.addx[(a ^ 0x80) * 256 + (b ^ 0x80)] : a;
+      sum += S8(row[c]);
+    }
+    const int mean = ThresholdIndex(t.thr1, sum);
+    for (int c = 0; c < l.n; ++c) sum2 += S8(t.sqall[mean * 256 + (row[c] ^ 0x80)]);
+    const int var = ThresholdIndex(t.thr2, sum2);
+    if (r == l.undefined_row) t.rsqok[var] = 0;
+    const int rs = t.rsqtab[var] ^ 0x80;
+    for (int c = 0; c < l.n; ++c) {
+      const uint8_t t7 = t.t127[rs * l.n + c];
+      const uint8_t t9 = t.t129[mean * 256 + (t7 ^ 0x80)];
+      const uint8_t t130 = t.subtab[t.idx[c] * 256 + (t9 ^ 0x80)];
+      const uint8_t t128 = t.mul[(t7 ^ 0x80) * 256 + (row[c] ^ 0x80)];
+      y[r * l.n + c] = t.addtab[(t128 ^ 0x80) * 256 + (t130 ^ 0x80)];
+    }
+  }
+
+  const std::array<uint32_t, 24> desc{
+      1, 4u | (l.fused ? 8u : 0u), l.x, l.o, l.y, l.small, uint32_t(l.rows), uint32_t(l.n),
+      uint32_t(l.nb), 0, l.x_stride, l.fused ? l.o_stride : 0, l.y_stride,
+      l.addx, l.subtab, l.mul, l.addtab, l.sqall, l.t127, l.t129, 0, 0, 0, 0};
+  for (size_t i = 0; i < desc.size(); ++i)
+    for (int b = 0; b < 4; ++b) put(l.desc + 4 * i + b, uint8_t(desc[i] >> (8 * b)), 1);
+  if (l.fused) table(t.addx, 65536, l.addx, 4);
+  table(t.subtab, t.subtab.size(), l.subtab, 5);
+  table(t.mul, 65536, l.mul, 6);
+  table(t.addtab, 65536, l.addtab, 7);
+  table(t.sqall, 65536, l.sqall, 8);
+  table(t.t127, t.t127.size(), l.t127, 9);
+  table(t.t129, 65536, l.t129, 10);
+  for (int i = 0; i < 256; ++i)
+    for (int b = 0; b < 4; ++b) {
+      put(l.small + 4 * i + b, uint8_t(uint32_t(t.thr1[i]) >> (8 * b)), 11);
+      put(l.small + 1024 + 4 * i + b, uint8_t(uint32_t(t.thr2[i]) >> (8 * b)), 11);
+    }
+  table(t.rsqtab, 256, l.small + 2048, 11);
+  table(t.rsqok, 256, l.small + 2304, 11);
+  table(t.idx, l.n, l.small + 2560, 11);
+
+  Job job{sim.ddr, std::vector<uint8_t>(kDdrSize), l.y, 0, l.rows * l.n};
+  for (int r = 0; r < l.rows; ++r)
+    for (int c = 0; c < l.n; ++c) {
+      const uint32_t addr = l.y + r * l.y_stride + c;
+      Require(owner[addr - kDdr] == 0, "LN layout overlap");
+      owner[addr - kDdr] = 12;
+      job.y_hi = std::max(job.y_hi, addr);
+      job.expected[addr - kDdr] = y[r * l.n + c];
+      job.expected_writes[addr - kDdr] = 1;
+    }
+  return job;
+}
+
+void RunLn(Sim& sim, const LnLayout& l, const std::string& name, uint32_t seed = 7) {
+  LnTables t;
+  const auto job = StageLn(sim, l, t, seed);
+  Require(sim.Start(l.desc) == kAccepted, name + ": START not accepted");
+  const long begin = sim.cycle;
+  Require(sim.Wait() == kDone, name + ": status");
+  Check(sim, job, name);
+  std::cout << "    " << sim.cycle - begin << " cycles\n";
+}
+
+// ---- SOFTMAX descriptor (flags bit 4; npu_softmax.v). The expected bytes come
+// from TFLM's reference softmax, the table block from the kernel's Prepare code.
+struct SmLayout {
+  uint32_t desc = kDesc;
+  uint32_t x = kDdr + 0x1000, y = kDdr + 0x80000, tab = kDdr + 0xe0000;
+  int rows = 9, n = 125;
+  uint32_t x_stride = 125, y_stride = 125;
+  double input_scale = 0.25;   // softmax input quantization
+  bool fused = true;           // a random monotone-free int8 table before it
+  int spread = 40;             // row values: max - this .. max
+};
+
+Job StageSm(Sim& sim, const SmLayout& l, uint32_t seed) {
+  std::mt19937 rng(seed);
+  for (uint32_t i = 0; i < kDdrSize; ++i) sim.ddr[i] = Canary(i, seed);
+  sim.writes.assign(sim.writes.size(), 0);
+  sim.reads.assign(sim.reads.size(), 0);
+  sim.cache.clear();
+  std::vector<uint8_t> owner(kDdrSize);
+  const auto put = [&](uint32_t addr, uint8_t value, uint8_t who) {
+    Require(owner.at(addr - kDdr) == 0 || owner[addr - kDdr] == who, "SM layout overlap");
+    owner[addr - kDdr] = who;
+    sim.Put(addr, value);
+  };
+  const auto word = [&](uint32_t addr, uint32_t value, uint8_t who) {
+    for (int b = 0; b < 4; ++b) put(addr + b, uint8_t(value >> (8 * b)), who);
+  };
+
+  tflite::SoftmaxParams params{};
+  int shift = 0;
+  tflite::PreprocessSoftmaxScaling(1.0, l.input_scale, 5, &params.input_multiplier, &shift);
+  params.input_left_shift = shift;
+  params.diff_min = -tflite::CalculateInputRadius(5, shift, 31);
+  using Diff = gemmlowp::FixedPoint<int32_t, 5>;
+  for (int k = 0; k < 256; ++k) {
+    int32_t e0 = 0, acc = 0;
+    if (-k >= params.diff_min) {
+      const auto e = gemmlowp::exp_on_negative_values(
+          Diff::FromRaw(tflite::MultiplyByQuantizedMultiplierGreaterThanOne(
+              -k, params.input_multiplier, params.input_left_shift)));
+      e0 = e.raw();
+      acc = gemmlowp::Rescale<12>(e).raw();
+    }
+    word(l.tab + 4 * k, uint32_t(e0), 4);
+    word(l.tab + 1024 + 4 * k, uint32_t(acc), 4);
+  }
+  std::vector<int8_t> lut(256);
+  for (int i = 0; i < 256; ++i) {
+    lut[i] = l.fused ? int8_t(rng()) : int8_t(i - 128);
+    put(l.tab + 2048 + i, uint8_t(lut[i]), 4);
+  }
+
+  std::vector<int8_t> in(l.rows * l.n), y(l.rows * l.n), out(l.rows * l.n);
+  for (int r = 0; r < l.rows; ++r) {
+    // Row kinds: one value only, full range, a narrow band below a maximum.
+    const int top = int(rng() % 256) - 128;
+    for (int c = 0; c < l.n; ++c) {
+      const int v = r % 5 == 0 ? top : r % 5 == 1 ? int(rng() % 256) - 128
+                                                  : top - int(rng() % uint32_t(l.spread));
+      in[r * l.n + c] = int8_t(std::max(v, -128));
+      y[r * l.n + c] = lut[in[r * l.n + c] + 128];
+      put(l.x + r * l.x_stride + c, uint8_t(in[r * l.n + c]), 2);
+    }
+  }
+  tflite::RuntimeShape shape(2);
+  shape.SetDim(0, l.rows);
+  shape.SetDim(1, l.n);
+  tflite::reference_ops::Softmax(params, shape, y.data(), shape, out.data());
+
+  const std::array<uint32_t, 24> desc{1, 16, l.x, 0, l.y, l.tab, uint32_t(l.rows),
+                                      uint32_t(l.n), 0, 0, l.x_stride, 0, l.y_stride};
+  for (size_t i = 0; i < desc.size(); ++i) word(l.desc + 4 * i, desc[i], 1);
+  Job job{sim.ddr, std::vector<uint8_t>(kDdrSize), l.y, 0, l.rows * l.n};
+  for (int r = 0; r < l.rows; ++r)
+    for (int c = 0; c < l.n; ++c) {
+      const uint32_t addr = l.y + r * l.y_stride + c;
+      Require(owner.at(addr - kDdr) == 0, "SM Y overlap");
+      owner[addr - kDdr] = 5;
+      job.expected[addr - kDdr] = uint8_t(out[r * l.n + c]);
+      job.expected_writes[addr - kDdr] = 1;
+      job.y_hi = std::max(job.y_hi, addr);
+    }
+  return job;
+}
+
+void RunSm(Sim& sim, const SmLayout& l, const std::string& name, uint32_t seed = 7) {
+  const auto job = StageSm(sim, l, seed);
+  Require(sim.Start(l.desc) == kAccepted, name + ": START not accepted");
+  const long begin = sim.cycle;
+  Require(sim.Wait() == kDone, name + ": status");
+  Check(sim, job, name);
+  std::cout << "    " << sim.cycle - begin << " cycles\n";
+}
+
 // Every line overlapping [addr, addr+bytes) becomes a dirty cache line that
 // holds the staged values while DDR holds garbage: only a clean before the
 // NPU reads makes the result right.
@@ -686,6 +943,139 @@ int main(int argc, char** argv) {
     }
     Require(sim.Wait() == kDone, "overlap status");
     Check(sim, job, "coherence: overlap with CPU work, aligned Y (CPU view)", true);
+  }
+
+  // ---- LayerNorm engine.
+  {
+    LnLayout l;
+    l.x += 3; l.o += 1; l.y += 2;  // unaligned rows with odd strides
+    l.x_stride = 517; l.o_stride = 513; l.y_stride = 519;
+    RunLn(sim, l, "ln fused, full other, unaligned rows");
+    l = LnLayout{};
+    l.rows = 40; l.o_stride = 0;
+    RunLn(sim, l, "ln fused, one other row for all rows", 8);
+    l = LnLayout{};
+    l.fused = false; l.rows = 5;
+    RunLn(sim, l, "ln without residual ADD", 9);
+    l = LnLayout{};
+    l.n = 125; l.nb = 1; l.rows = 6; l.x_stride = l.o_stride = l.y_stride = 125;
+    l.x += 1; l.o += 2; l.y += 3;
+    RunLn(sim, l, "ln n=125 (partial words), one SUB row, tight strides", 10);
+    for (const int n : {1, 2, 3, 5}) {
+      l = LnLayout{};
+      l.n = n; l.nb = 37; l.rows = 5;
+      l.x_stride = l.o_stride = l.y_stride = uint32_t(n + 3);
+      RunLn(sim, l, "ln n=" + std::to_string(n) + ", 37 SUB rows", 11 + n);
+    }
+    l = LnLayout{};
+    l.rows = 125;
+    RunLn(sim, l, "ln fused, 125 x 512 (BERT layer size)", 20);
+    sim.slow_writes = true;  // the output pipeline stalls on every segment
+    RunLn(sim, LnLayout{}, "ln with a slow write channel", 28);
+    l = LnLayout{};
+    l.fused = false; l.n = 131; l.rows = 7; l.x_stride = l.y_stride = 133;
+    RunLn(sim, l, "ln n=131 with a slow write channel", 29);
+    sim.slow_writes = false;
+
+    LnTables t;
+    l = LnLayout{};
+    l.undefined_row = 3;
+    StageLn(sim, l, t, 21);
+    Require(sim.Start(l.desc) == kAccepted && sim.Wait() == kLayerNormError &&
+                sim.Status() == kLayerNormError, "undefined RSQRT not reported");
+    RunLn(sim, LnLayout{}, "ln after an undefined-RSQRT error", 22);
+
+    // Dirty tables and rows in the CPU cache, stale Y lines (CPU view).
+    l = LnLayout{};
+    const auto job = StageLn(sim, l, t, 23);
+    MakeDirty(sim, l.small, 2560 + 512);
+    MakeDirty(sim, l.mul + 1000, 3000);
+    MakeDirty(sim, l.x + 512, 1024);
+    for (uint32_t a = l.y; a < l.y + 9 * 512; a += 32) sim.CpuRead(a);
+    sim.coherence_delay = 200;
+    Require(sim.Start(l.desc) == kAccepted && sim.Wait() == kDone, "ln coherence status");
+    Check(sim, job, "ln coherence: dirty tables/rows, stale Y (CPU view)", true);
+    Check(sim, job, "ln coherence: same job, DDR after write-back");
+    sim.coherence_delay = 5;
+
+    // Bad descriptors are rejected before any DDR write.
+    const std::array<std::pair<int, uint32_t>, 6> bad{{{1, 4u | 8u | 16u},
+        {7, 513}, {8, 257}, {17, l.sqall + 2}, {18, 0x6ffffff0u}, {12, 511}}};
+    for (const auto& [word, value] : bad) {
+      StageLn(sim, l, t, 24);
+      sim.PutWord(l.desc + 4 * word, value);
+      Require(sim.Start(l.desc) == kAccepted && sim.Wait() == kBadDescriptor,
+              "bad LN descriptor word " + std::to_string(word) + " accepted");
+      for (uint32_t i = 0; i < kDdrSize; ++i)
+        Require(sim.writes[i] == 0, "rejected LN job wrote DDR");
+    }
+    std::cout << "B PASS LN descriptor validation, undefined RSQRT, dirty cache, recovery\n";
+
+    // Read / write faults in the engine's table loads and row output.
+    StageLn(sim, l, t, 25);
+    sim.inject_read_error = l.mul + 40000;
+    Require(sim.Start(l.desc) == kAccepted && sim.Wait() == kReadError, "LN read fault");
+    sim.inject_read_error.reset();
+    StageLn(sim, l, t, 26);
+    sim.inject_write_error = true;
+    Require(sim.Start(l.desc) == kAccepted && sim.Wait() == kWriteError, "LN write fault");
+    sim.inject_write_error = false;
+    RunLn(sim, LnLayout{}, "ln after read and write faults", 27);
+    Run(sim, projection, DefaultLayout(projection), "FC right after a LayerNorm job");
+  }
+
+  // ---- Softmax engine.
+  {
+    SmLayout l;
+    RunSm(sim, l, "softmax 9 x 125, fused table", 40);
+    l.fused = false; l.input_scale = 0.07; l.spread = 200;
+    RunSm(sim, l, "softmax without a table, small scale", 41);
+    l = SmLayout{};
+    l.x += 1; l.y += 3; l.x_stride = 131; l.y_stride = 127; l.rows = 40; l.input_scale = 1.3;
+    RunSm(sim, l, "softmax unaligned rows, odd strides, large scale", 42);
+    for (const int n : {1, 2, 3, 4, 5, 15, 16, 17, 64, 255, 256}) {
+      l = SmLayout{};
+      l.n = n; l.rows = 6; l.x_stride = uint32_t(n + 2); l.y_stride = uint32_t(n + 1);
+      RunSm(sim, l, "softmax n=" + std::to_string(n), 50 + n);
+    }
+    l = SmLayout{};
+    l.rows = 1;
+    RunSm(sim, l, "softmax one row", 43);
+    l.rows = 1000; l.x = kDdr + 0x1000; l.y = kDdr + 0x40000;
+    RunSm(sim, l, "softmax 1000 x 125 (BERT layer size)", 44);
+    sim.slow_writes = true;
+    l.rows = 60;
+    RunSm(sim, l, "softmax with a slow write channel", 45);
+    sim.slow_writes = false;
+
+    l = SmLayout{};
+    const auto job = StageSm(sim, l, 46);
+    MakeDirty(sim, l.tab, 2304);
+    MakeDirty(sim, l.x + 300, 500);
+    for (uint32_t a = l.y; a < l.y + 9 * 125; a += 32) sim.CpuRead(a);
+    Require(sim.Start(l.desc) == kAccepted && sim.Wait() == kDone, "sm coherence status");
+    Check(sim, job, "softmax coherence: dirty table/rows, stale Y (CPU view)", true);
+
+    const std::array<std::pair<int, uint32_t>, 6> bad{{{1, 16u | 4u}, {1, 17u},
+        {7, 257}, {5, l.tab + 2}, {12, 124}, {6, 0}}};
+    for (const auto& [word, value] : bad) {
+      StageSm(sim, l, 47);
+      sim.PutWord(l.desc + 4 * word, value);
+      Require(sim.Start(l.desc) == kAccepted && sim.Wait() == kBadDescriptor,
+              "bad softmax descriptor word " + std::to_string(word) + " accepted");
+    }
+    StageSm(sim, l, 48);
+    sim.inject_read_error = l.x + 500;
+    Require(sim.Start(l.desc) == kAccepted && sim.Wait() == kReadError, "SM read fault");
+    sim.inject_read_error.reset();
+    StageSm(sim, l, 49);
+    sim.inject_write_error = true;
+    Require(sim.Start(l.desc) == kAccepted && sim.Wait() == kWriteError, "SM write fault");
+    sim.inject_write_error = false;
+    RunSm(sim, l, "softmax after read and write faults", 50);
+    Run(sim, projection, DefaultLayout(projection), "FC right after a softmax job");
+    RunLn(sim, LnLayout{}, "ln after softmax and FC", 51);
+    RunSm(sim, l, "softmax after ln", 52);
   }
 
   // ---- Errors and recovery.
