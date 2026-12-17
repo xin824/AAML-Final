@@ -299,10 +299,12 @@ void* BatchMatMulInit(TfLiteContext* context, const char* buffer,
 //   adj_y = 1: R is stored [C][B] = [N][K] -> flag 0
 //   adj_y = 0: R is stored [B][C] = [K][N] -> NPU_FLAG_W_KN (no CPU transpose)
 // Unsupported shapes keep the CPU reference path.
+// fold (PrepareFolded): bit 0 / 1 / 2 = lhs / rhs / output is stored as
+// [d0][d2][d1][d3] of its logical 4D shape [d0][d1][d2][d3] (heads = d1).
 TfLiteStatus PrepareNpu(TfLiteContext* context,
                         const PrepareOpContext& op_context,
                         const RuntimeShape& lhs_shape,
-                        const RuntimeShape& rhs_shape, int rank) {
+                        const RuntimeShape& rhs_shape, int rank, int fold = 0) {
   OpData* op_data = op_context.op_data;
   op_data->use_npu = false;
   op_data->npu_desc = nullptr;
@@ -348,6 +350,22 @@ TfLiteStatus PrepareNpu(TfLiteContext* context,
   p.x_batch_stride = lb == 1 ? 0 : a * kdim;
   p.w_batch_stride = rb == 1 ? 0 : kdim * c;
   p.y_batch_stride = a * c;
+  if (fold != 0) {
+    // [1][H][r][d] stored as [1][r][H][d]: row stride H*d, head stride d.
+    TF_LITE_ENSURE(context, rank == 4 && lb == batch && rb == batch);
+    if (fold & 1) {
+      p.x_row_stride = batch * kdim;
+      p.x_batch_stride = kdim;
+    }
+    if (fold & 2) {
+      p.w_row_stride = batch * rhs_shape.Dims(3);
+      p.w_batch_stride = rhs_shape.Dims(3);
+    }
+    if (fold & 4) {
+      p.y_row_stride = batch * c;
+      p.y_batch_stride = c;
+    }
+  }
   p.x_offset = -op_data->quantization->lhs_zero_point;
   p.w_offset = -op_data->quantization->rhs_zero_point;
   p.y_zero_point = op_data->quantization->output_zero_point;
@@ -357,8 +375,42 @@ TfLiteStatus PrepareNpu(TfLiteContext* context,
   return kTfLiteOk;
 }
 
+// [AAML] rewrite_model FoldTransposesIntoBmm removed the (0,2,1,3) TRANSPOSEs
+// around this op.  Input 2 = int32[13] {flags, logical lhs[4], rhs[4],
+// output[4]}; operand i with bit i set (0 lhs, 1 rhs, 2 output) is stored as
+// [d0][d2][d1][d3] of its logical shape, which the NPU reads / writes in place
+// (PrepareNpu fold strides).  Only the NPU path runs such an op.
+TfLiteStatus PrepareFolded(TfLiteContext* context, TfLiteNode* node,
+                           const PrepareOpContext& op_context) {
+  MicroContext* micro_context = GetMicroContext(context);
+  TfLiteTensor* fold = micro_context->AllocateTempInputTensor(node, 2);
+  TF_LITE_ENSURE(context, fold != nullptr && fold->type == kTfLiteInt32 &&
+                              NumElements(fold) == 13 && fold->data.i32 != nullptr);
+  int32_t v[13];
+  for (int i = 0; i < 13; ++i) v[i] = fold->data.i32[i];
+  micro_context->DeallocateTempTfLiteTensor(fold);
+  const RuntimeShape lhs_shape(4, v + 1), rhs_shape(4, v + 5), out_shape(4, v + 9);
+  TF_LITE_ENSURE(context, v[0] > 0 && v[0] < 8 && !op_context.params->adj_x &&
+                              op_context.lhs->type == kTfLiteInt8);
+  TF_LITE_ENSURE_EQ(context, lhs_shape.FlatSize(), NumElements(op_context.lhs));
+  TF_LITE_ENSURE_EQ(context, rhs_shape.FlatSize(), NumElements(op_context.rhs));
+  TF_LITE_ENSURE_EQ(context, out_shape.FlatSize(), NumElements(op_context.output));
+  // out = [1][H][M][N] with M from lhs and N from rhs.
+  const bool adj_y = op_context.params->adj_y;
+  TF_LITE_ENSURE(context, out_shape.Dims(0) == 1 && out_shape.Dims(1) == lhs_shape.Dims(1) &&
+                              out_shape.Dims(2) == lhs_shape.Dims(2) &&
+                              out_shape.Dims(3) == rhs_shape.Dims(adj_y ? 2 : 3) &&
+                              lhs_shape.Dims(3) == rhs_shape.Dims(adj_y ? 3 : 2));
+  TF_LITE_ENSURE_OK(context, PrepareNpu(context, op_context, lhs_shape, rhs_shape, 4, v[0]));
+  if (!op_context.op_data->use_npu) {
+    MicroPrintf("BATCH_MATMUL with folded transposes needs the NPU");
+    return kTfLiteError;
+  }
+  return kTfLiteOk;
+}
+
 TfLiteStatus BatchMatMulPrepare(TfLiteContext* context, TfLiteNode* node) {
-  TF_LITE_ENSURE_EQ(context, NumInputs(node), 2);
+  TF_LITE_ENSURE(context, NumInputs(node) == 2 || NumInputs(node) == 3);
   TF_LITE_ENSURE_EQ(context, NumOutputs(node), 1);
 
   PrepareOpContext op_context(context, node);
@@ -429,6 +481,7 @@ TfLiteStatus BatchMatMulPrepare(TfLiteContext* context, TfLiteNode* node) {
     op_data->quantization->rhs_zero_point = rhs_data->params.zero_point;
     op_data->quantization->output_zero_point = output->params.zero_point;
   }
+  if (NumInputs(node) == 3) return PrepareFolded(context, node, op_context);
 
   const int output_rank = std::max(lhs_rank, rhs_rank);
   const RuntimeShape extended_lhs_shape =

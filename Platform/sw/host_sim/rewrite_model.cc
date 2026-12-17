@@ -1,6 +1,12 @@
 // rewrite_model: offline, input-independent graph rewrites for BERT-Medium.
 //
 //   rewrite_model <in.tflite> <out.tflite> [--no-const-attn] [--no-cls]
+//                 [--no-identity] [--no-layernorm] [--no-add-ln]
+//                 [--no-softmax-mul] [--no-reshape-fold] [--no-bmm-fold]
+//
+// Passes 1) and 2) are described here; the later ones (identity ops,
+// LayerNorm fusion, ADD -> LayerNorm, MUL -> SOFTMAX, RESHAPE folding,
+// TRANSPOSE -> BATCH_MATMUL) have their own comments below.
 //
 // 1) Constant-attention layers.  If the softmax input can only ever take ONE
 //    int8 value (proved by exhaustively evaluating the int8 ADD/SUB/MUL chain
@@ -423,7 +429,8 @@ static void RebuildLive() {
       for (int t : o->inputs) if (t >= 0) live_cons[t].push_back(-1);
 }
 static int LiveProducer(int t) {
-  if (t < 0) return -1;
+  // Tensors added by the rewrites (AddTensor) are constants: no producer.
+  if (t < 0 || t >= (int)producer.size()) return -1;
   int p = producer[t];
   return (p >= 0 && !removed.count(p)) ? p : -1;
 }
@@ -677,6 +684,64 @@ static int FoldReshapes() {
   return n;
 }
 
+// ---------------------------------------------------------------------------
+// TRANSPOSE folding into BATCH_MATMUL: a (0,2,1,3) TRANSPOSE that feeds a
+// BATCH_MATMUL operand (and is read only by it), or that is the only reader of
+// its result, only reorders [1][T][H][D] <-> [1][H][T][D].  The NPU reads and
+// writes such an operand in place with row stride H*D and head (batch) stride
+// D, so the TRANSPOSE is removed and the BATCH_MATMUL gets input 2, an int32
+// carrier {flags, logical lhs[4], rhs[4], out[4]}: bit i of flags (0 lhs,
+// 1 rhs, 2 output) marks an operand stored as [d0][d2][d1][d3] of its logical
+// shape (tflm_patches/.../batch_matmul.cc PrepareFolded).
+// ---------------------------------------------------------------------------
+static int FoldTransposesIntoBmm() {
+  std::set<int> io(G->outputs.begin(), G->outputs.end());
+  io.insert(G->inputs.begin(), G->inputs.end());
+  auto same_q = [](int a, int b) { return Int8(a) && Int8(b) && Scale(a) == Scale(b) && Zp(a) == Zp(b); };
+  auto logical4 = [](int t) {
+    const std::vector<int>& s = T(t)->shape;
+    return s.size() == 4 && s[0] == 1;
+  };
+  int n = 0;
+  RebuildLive();
+  for (size_t i = 0; i < G->operators.size(); ++i) {
+    if (removed.count((int)i) || Code((int)i) != BuiltinOperator_BATCH_MATMUL) continue;
+    OperatorT& op = *G->operators[i];
+    const auto* opt = op.builtin_options.AsBatchMatMulOptions();
+    if (op.inputs.size() != 2 || opt == nullptr || opt->adj_x) continue;
+    const int out = op.outputs[0];
+    if (!logical4(op.inputs[0]) || !logical4(op.inputs[1]) || !logical4(out)) continue;
+    std::vector<int32_t> carrier = {0};
+    for (int t : {op.inputs[0], op.inputs[1], out})
+      carrier.insert(carrier.end(), T(t)->shape.begin(), T(t)->shape.end());
+    int flags = 0;
+    for (int k = 0; k < 2; ++k) {
+      const int t = op.inputs[k], tr = LiveProducer(t);
+      if (!IsSwap12(tr) || io.count(t) || live_cons[t].size() != 1) continue;
+      const int src = G->operators[tr]->inputs[0];
+      if (!same_q(src, t)) continue;
+      op.inputs[k] = src;
+      removed.insert(tr);
+      flags |= 1 << k;
+    }
+    if (!io.count(out) && live_cons[out].size() == 1 && IsSwap12(live_cons[out][0])) {
+      const int tr = live_cons[out][0], dst = G->operators[tr]->outputs[0];
+      if (same_q(out, dst)) {
+        op.outputs[0] = dst;
+        producer[dst] = (int)i;
+        removed.insert(tr);
+        flags |= 4;
+      }
+    }
+    if (flags == 0) continue;
+    carrier[0] = flags;
+    op.inputs.push_back(AddTensor(T(out)->name + "/fold", TensorType_INT32, {13}, Int32Bytes(carrier)));
+    n += (flags & 1) + ((flags >> 1) & 1) + ((flags >> 2) & 1);
+    RebuildLive();
+  }
+  return n;
+}
+
 // Drop tensors no operator uses (TFLM would still reserve arena for them) and
 // buffers no tensor uses (the removed Q/K weights), then renumber.
 static void Compact() {
@@ -721,7 +786,7 @@ static void Compact() {
 int main(int argc, char** argv) {
   CHECK(argc >= 3, "usage: rewrite_model in.tflite out.tflite [--no-const-attn] [--no-cls]");
   bool do_const = true, do_cls = true, do_ident = true, do_ln = true, do_reshape = true,
-       do_addln = true, do_smxmul = true;
+       do_addln = true, do_smxmul = true, do_bmmfold = true;
   for (int i = 3; i < argc; ++i) {
     if (!strcmp(argv[i], "--no-const-attn")) do_const = false;
     else if (!strcmp(argv[i], "--no-cls")) do_cls = false;
@@ -730,6 +795,7 @@ int main(int argc, char** argv) {
     else if (!strcmp(argv[i], "--no-reshape-fold")) do_reshape = false;
     else if (!strcmp(argv[i], "--no-add-ln")) do_addln = false;
     else if (!strcmp(argv[i], "--no-softmax-mul")) do_smxmul = false;
+    else if (!strcmp(argv[i], "--no-bmm-fold")) do_bmmfold = false;
   }
   std::ifstream f(argv[1], std::ios::binary);
   std::vector<char> buf((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
@@ -755,6 +821,7 @@ int main(int argc, char** argv) {
   if (do_ln && do_addln) printf("ADDs fused into layernorms: %d\n", FuseAddIntoLayerNorm());
   if (do_smxmul) printf("MULs fused into softmax: %d\n", FuseMulIntoSoftmax());
   if (do_reshape) printf("reshapes folded into transposes: %d\n", FoldReshapes());
+  if (do_bmmfold) printf("transposes folded into batch matmuls: %d\n", FoldTransposesIntoBmm());
 
   // Emit the new operator list.
   std::vector<std::unique_ptr<OperatorT>> ops;

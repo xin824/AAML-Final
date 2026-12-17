@@ -80,6 +80,7 @@ elementwise ops.  All changes below are bit-exact with the TFLM reference:
 | MEAN over the last axis | `tflm_patches/.../reduce.cc` | Same per-row float formula as the reference, only the summation loop changes |
 | int8 SOFTMAX with `exp` tables | `tflm_patches/.../softmax.cc` | Tables built with the same gemmlowp functions; reciprocal/rounding unchanged |
 | LayerNorm (MEAN, SQUARED_DIFFERENCE, MEAN, RSQRT, 3x MUL, SUB, ADD) fused into custom op `AAML_LAYERNORM` | `rewrite_model.cc` (`--no-layernorm` to skip) + `tflm_patches/.../aaml_layernorm.cc`, registered in `project/tflm_ops.cc` | Same Prepare math and element formulas as each original op; the host build checks every fast requantization against `MultiplyByQuantizedMultiplier` |
+| (0,2,1,3) TRANSPOSEs around BATCH_MATMUL removed; the NPU uses head-interleaved strides | `rewrite_model.cc` (`--no-bmm-fold` to skip) + `tflm_patches/.../batch_matmul.cc` (`PrepareFolded`) | Only the layout changes (same bytes, same descriptor arithmetic); the software NPU model follows the descriptor strides exactly; BIT-EXACT |
 
 ## RV32 instruction-count emulator (`rv_sim.py`)
 
