@@ -266,10 +266,27 @@ assign mem_confirmed_hit_o = dispatch_is_fast & dcache_hit_i;
 // reg_mem_mask_i/reg_mem_rd_i/reg_mem_wr_i are already held steady by
 // EX_MEM_Reg for the whole window, so no separate latch is needed here the
 // way the old mem_fast_addr_p/mem_fast_mask_p family required.
-wire mem_fast_hold = dispatch_is_fast | mem_fast_active;
-assign dcache_daddr_o  = mem_fast_hold ? reg_mem_addr_i    : mmu_dcache_addr;
-assign dcache_data_o   = mem_fast_hold ? reg_mem_data_wr_i : mmu_dcache_data;
-assign dcache_mask_o   = mem_fast_hold ? reg_mem_mask_i    : mmu_dcache_mask;
+//
+// The address/data/mask select is a register (slow_active) instead of the
+// combinational dispatch_is_fast: the D-cache tag lookup hangs off this
+// address, so the select must not wait for the fast-path decode.  It only
+// differs from the old "dispatch_is_fast | mem_fast_active" select in cycles
+// where the D-cache does not use the address: idle cycles, fence.i, and the
+// slow-path dispatch cycle itself (lsu/mmu register the request, so their
+// first D-cache access comes at least one cycle after dispatch, when
+// slow_active is already set; it stays set until the slow op writes back).
+reg slow_active;
+always @(posedge clk_i or negedge rst_i) begin
+    if (~rst_i)
+        slow_active <= 1'b0;
+    else if (req_p & ~dispatch_is_fast & ~dispatch_is_fencei)
+        slow_active <= 1'b1;
+    else if (lsu_writeback_valid)
+        slow_active <= 1'b0;
+end
+assign dcache_daddr_o  = slow_active ? mmu_dcache_addr : reg_mem_addr_i;
+assign dcache_data_o   = slow_active ? mmu_dcache_data : reg_mem_data_wr_i;
+assign dcache_mask_o   = slow_active ? mmu_dcache_mask : reg_mem_mask_i;
 assign dcache_req_rd_o = dispatch_is_fast ? reg_mem_rd_i   : mmu_dcache_rd;
 assign dcache_req_wr_o = dispatch_is_fast ? reg_mem_wr_i   : mmu_dcache_wr;
 
