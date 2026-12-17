@@ -12,6 +12,10 @@
 #include "tflm_ops.h"
 
 // Build with APP_DEFINES=-DTFLM_OP_PROFILE to get per-op mcycle totals.
+#ifdef NPU_JOB_PROF
+extern "C" void npu_prof_reset(void);
+extern "C" void npu_prof_print(void);
+#endif
 #ifdef TFLM_OP_PROFILE
 #include <new>
 
@@ -98,6 +102,9 @@ void tflm_run_inference(void) {
 #ifdef TFLM_OP_PROFILE
     op_profiler.Reset();
 #endif
+#ifdef NPU_JOB_PROF
+    npu_prof_reset();
+#endif
     uint64_t start_cycles = perf_get_mcycle64();
     TfLiteStatus status = interpreter.Invoke();
     uint64_t cycles = perf_get_mcycle64() - start_cycles;
@@ -119,6 +126,9 @@ void tflm_run_inference(void) {
 #ifdef TFLM_OP_PROFILE
     printf("Per-op cycles (test case %u):\n", (unsigned)sample_index);
     op_profiler.Print("cycles");
+#endif
+#ifdef NPU_JOB_PROF
+    npu_prof_print();
 #endif
   }
 

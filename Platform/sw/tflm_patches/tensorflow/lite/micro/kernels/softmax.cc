@@ -32,6 +32,13 @@ limitations under the License.
 #ifndef AAML_SOFTMAX_V2
 #define AAML_SOFTMAX_V2 1
 #endif
+// AAML_SOFTMAX_REV: 1 = keep the exp tables reversed (index 255 - k), so a
+// row's lookups are base[x] with base = rev + 255 - max (no subtract per
+// element), walk the rows by pointer, and drop the lower output clamp
+// (the scaled exponent is never negative, so the output is >= -128).
+#ifndef AAML_SOFTMAX_REV
+#define AAML_SOFTMAX_REV 1
+#endif
 // AAML_SOFTMAX_UNROLL: unroll the v2 per-element loops by 8.
 #ifndef AAML_SOFTMAX_UNROLL
 #define AAML_SOFTMAX_UNROLL 1
@@ -112,6 +119,8 @@ struct AamlSoftmaxData {
   uint8_t valid[256];     // index k = -input_diff
   int32_t exp0[256];      // exp_on_negative_values(...).raw()
   int32_t exp_acc[256];   // Rescale<kAccumulationIntegerBits>(...).raw()
+  int32_t exp0_rev[256];  // exp0[255 - t]
+  int32_t acc_rev[256];   // exp_acc[255 - t]
 };
 
 void* AamlSoftmaxInit(TfLiteContext* context, const char* buffer, size_t length) {
@@ -174,6 +183,10 @@ TfLiteStatus AamlSoftmaxPrepare(TfLiteContext* context, TfLiteNode* node) {
     const auto e = exp_on_negative_values(scaled_diff_f8);
     d->exp0[k] = e.raw();
     d->exp_acc[k] = gemmlowp::Rescale<kAccumulationIntegerBits>(e).raw();
+  }
+  for (int t = 0; t < 256; ++t) {
+    d->exp0_rev[t] = d->exp0[255 - t];
+    d->acc_rev[t] = d->exp_acc[255 - t];
   }
   return kTfLiteOk;
 }
@@ -247,14 +260,39 @@ void AamlSoftmaxInt8V2(const AamlSoftmaxData& d, const TfLiteEvalTensor* input,
       for (int c = 0; c < depth; ++c) mx = in[c] > mx ? in[c] : mx;
     }
     int32_t sum_raw = 0;
+#if AAML_SOFTMAX_REV
+    // exp_acc[mx - x] == acc_rev[255 - mx + x]; index stays in [0, 255].
+    const int32_t* acc_base = d.acc_rev + 255 - mx;
+    const int8_t* const in_end = in + depth;
+    {
+      const int8_t* p = in;
+      AAML_SMX_UNROLL
+      for (; p != in_end; ++p) sum_raw += acc_base[*p];
+    }
+#else
     AAML_SMX_UNROLL
     for (int c = 0; c < depth; ++c) sum_raw += exp_acc[mx - in[c]];
+#endif
     int num_bits_over_unit;
     const int32_t scale = GetReciprocal(sum_raw, kAccumulationIntegerBits, &num_bits_over_unit);
     const int e = num_bits_over_unit + 31 - 8;
     const int32_t mask = static_cast<int32_t>((1ll << e) - 1);
     const int32_t half = mask >> 1;
     const int64_t s64 = scale;
+#if AAML_SOFTMAX_REV
+    const int32_t* e0_base = d.exp0_rev + 255 - mx;
+    {
+      const int8_t* p = in;
+      int8_t* o = out;
+      AAML_SMX_UNROLL
+      for (; p != in_end; ++p, ++o) {
+        const int32_t h = static_cast<int32_t>((s64 * e0_base[*p] + (1ll << 30)) >> 31);
+        int32_t v = (h >> e) + ((h & mask) > half) - 128;
+        *o = static_cast<int8_t>(v > 127 ? 127 : v);
+      }
+    }
+    continue;
+#endif
     AAML_SMX_UNROLL
     for (int c = 0; c < depth; ++c) {
       // SaturatingRoundingDoublingHighMul for a, b >= 0 (no saturation case).
