@@ -47,7 +47,7 @@ make tools
 
 ## NPU driver and software NPU model (member C)
 
-FC and BATCH_MATMUL go through the NPU interface of `DESIGN.md` v1:
+FC, BATCH_MATMUL, LayerNorm and SOFTMAX go through the NPU interface of `DESIGN.md`:
 
 | File | Role |
 |---|---|
@@ -55,6 +55,8 @@ FC and BATCH_MATMUL go through the NPU interface of `DESIGN.md` v1:
 | `app/npu_sw_model.h/.cc` | Executes a descriptor exactly as the hardware must (strides, W layout flag, offsets, Qparams, double-rounding requant, clamp) |
 | `tflm_patches/.../fully_connected.cc` | Prepare: `bias' = bias + input_offset * sum(W)`, Qparams table, descriptor. Eval: X/Y address + `npu_run` |
 | `tflm_patches/.../batch_matmul.cc` | One descriptor per operator, 8 heads as `batch_count`; `adj_y=0` uses the `[K][N]` flag (no CPU transpose) |
+| `tflm_patches/.../aaml_layernorm.cc` | Prepare: the kernel's tables become a LAYERNORM descriptor (`npu_ln_desc_build`). Single-row LayerNorms and unsupported shapes stay on the CPU path; `AAML_LN_NPU=0` in the file disables the NPU job |
+| `tflm_patches/.../softmax.cc` | Prepare: the `exp` tables become a SOFTMAX descriptor (`npu_sm_desc_build`); `AAML_SOFTMAX_NPU=0` disables it. The host build compares every NPU or CPU result with the reference-structured version |
 
 Where the instruction goes:
 
@@ -86,7 +88,8 @@ elementwise ops.  All changes below are bit-exact with the TFLM reference:
 
 Runs the firmware ELF in Unicorn (`pip3 install --target ~/.pylib-uc unicorn`),
 types `t` into the menu, makes `mcycle` return the executed-instruction count
-and executes NPU `START`/`STATUS` with a numpy model of `DESIGN.md` v1.
+and executes NPU `START`/`STATUS` (matrix, LAYERNORM and SOFTMAX jobs) with a numpy
+model of `DESIGN.md`.
 
 ```
 make -C .. BUILD_DIR=$PWD/../../build/sw_prof APP_DEFINES=-DTFLM_OP_PROFILE

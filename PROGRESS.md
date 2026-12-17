@@ -214,3 +214,33 @@ make -C Platform/hw/tests/npu test
 - 試過但不保留：
   - 另一版 LayerNorm（一次讀 4 byte、`MUL(x, t127)` 用 `mulhsu` 計算、`SUB` 列快取）與 SOFTMAX 輸出改用 `mulhu`：LayerNorm 每筆 67.2M，比 C 的 60.2M 慢，改用 C 的版本。
   - 70 MHz：瓶頸是 D-cache tag（2048 深 LUTRAM）→ hit → 前端 admission 的單一 cycle 路徑，要 4-way 化 cache 或延後 admission 才能解，代價大於 7.7% 的時脈收益。
+
+**B：LayerNorm 與 SOFTMAX 改由 NPU 執行（2026-12-18）**：起點是 `6a9142e`。同一塊板子、預設 `make run` 韌體、65 MHz，5/5 PASS。
+
+| 項目 | 5 筆 cycles | 相對起點 |
+| --- | --- | --- |
+| `6a9142e` | 500,256,767 | |
+| + LayerNorm 引擎、SOFTMAX 引擎（新 bitstream） | **135,181,234** | **−73.0%（快 3.70×）** |
+
+每種 op（test 0，profiling build）：
+
+| op | 之前 | 現在 |
+| --- | ---: | ---: |
+| FULLY_CONNECTED | 21.4M | 20.9M |
+| AAML_LAYERNORM | 60.0M | **4.1M** |
+| BATCH_MATMUL | 0.9M | 0.9M |
+| SOFTMAX | 16.9M | **0.46M** |
+| TANH、GATHER 等 | 0.7M | 0.7M |
+| 合計 | 99.9M | **27.1M** |
+
+- 介面：沿用同一個 `START` 指令和 96-byte descriptor，flags 新增 LAYERNORM 與 SOFTMAX 兩種工作（`DESIGN.md` §1）。AXI、memory map、時脈都不變。
+- `npu_ln.v`：只做查表、加總和門檻比較，表就是 C 的 kernel 在 Prepare 建好的那些；4 張 64 KB 表放在 GEMM 閒置時的 W 緩衝，不增加 BRAM 和 DSP。125×512 一個工作約 29 萬 cycles（CPU 約 350 萬）。
+- `npu_softmax.v`：和 TFLM 參考 softmax 相同的整數運算，乘法共用 GEMM 的 requant 管線。1000×125 一個工作約 23 萬 cycles（CPU 約 800 萬）。
+- 軟體（C 的檔案）：`aaml_layernorm.cc`、`softmax.cc` 在 Prepare 建 descriptor，Eval 改送 NPU；形狀不支援、單列的 LayerNorm、或 `NPU_ENABLE=0` 時走原本的 CPU 路徑。`npu_driver`、`npu_sw_model`、`rv_sim.py` 都支援兩種新工作。
+- CPU timing：只加 LayerNorm 引擎時，「D-cache tag 比對 → 放行下一個 load/store → 前端」這條路徑在 65 MHz 違規（WNS −0.650 ns）。改成前一個 load/store 完成的那個 cycle 才放行下一個（`PipelineCtrl.v`），連續的記憶體指令多 1 cycle。dispatcher 的 descriptor 檢查也拆成每拍一步。結果 **WNS +0.137 ns、WHS +0.013 ns**，0 條違規；LUT 67.6%、slice 95.9%、BRAM 92.2%、DSP 100%。
+- 驗證：
+  - `make -C Platform/hw/tests/npu test` 全部 PASS：LayerNorm 用隨機表比對，SOFTMAX 直接比對 TFLM 參考實作，另有未對齊、寫入端反壓、髒 cache、錯誤 descriptor 和 AXI 錯誤的案例。
+  - 新增 `make -C Platform/hw/tests/cpu test`：隨機 RV32IM 程式在 CPU RTL 和指令集模擬器上比對暫存器、記憶體和 MMIO 順序，執行中穿插 NPU 的 cache walk。1500 個程式通過；故意改壞放行條件都會失敗。
+  - host_sim 對原始模型 5 筆 public + 30 筆隨機輸入 BIT-EXACT。
+  - 上板：75 個 LayerNorm 工作（4,800,000 bytes）和 10 個 SOFTMAX 工作（1,250,000 bytes）逐 byte 和 CPU 路徑比對，0 個不同；NPU 壓力測試與「store 緊接 `START`」race 測試各 48/48；平台測試和之前相同（只有已知的 NPU stub check）。
+- 下一步：FC 占 77%。PE 現在每個用 2 顆 DSP（乘法、累加各一），合成 1 顆就能把陣列加大到約兩倍；同時要加大 K=512 時的 W slab，減少 X 重複載入。

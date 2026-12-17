@@ -49,7 +49,7 @@ Verification: outputs are bit-identical to the original model on the 5 public te
 
 ### NPU and software build
 - `make prog` builds the bitstream with the NPU; `make run` builds the firmware with default
-  settings (FC/BATCH_MATMUL on the NPU, no extra flags needed).
+  settings (FC, BATCH_MATMUL, LayerNorm and SOFTMAX on the NPU, no extra flags needed).
 - **`Platform/sw/runtime/linker.ld` was fixed**: the original `.bss` rule did not include the
   small-data sections (`.sbss*`, `.scommon`), so those zero-initialized variables were placed
   after `__bss_end` and never cleared by `crt0`. Because DDR keeps its contents across FPGA
@@ -65,10 +65,21 @@ Verification: outputs are bit-identical to the original model on the 5 public te
   current one is used; the GEMM copies each microtile's sums out of the PE array after its
   drain and starts the next microtile while the results are requantized and written.
   Descriptor ABI, AXI interface and clock are unchanged.
+- **LayerNorm and softmax engines in the NPU** (`npu_ln.v`, `npu_softmax.v`): started by the
+  same `START` instruction and 96-byte descriptor as a matrix job (`DESIGN.md` §1), using the
+  NPU's existing 32-bit AXI master. Both compute exactly what the CPU kernels compute, from
+  the tables those kernels build in Prepare: LayerNorm is table lookups, sums and threshold
+  comparisons (its four 64 KB tables use the GEMM's idle W buffers); softmax does its
+  multiplications in the GEMM's requantization pipeline. The CPU kernels remain as the
+  fallback for other shapes and for `-DNPU_ENABLE=0`.
 - **CPU micro-architecture (TA Q&A: allowed)**: D-cache enlarged to 128 KiB (2 ways × 2048
-  sets, 32-byte lines; AXI unchanged), and two timing-only RTL changes on the CPU's critical
-  path (an equivalent form of the frontend redirect, and the D-cache request select in
-  `MEM.v` taken from a register). Post-route at 65 MHz: WNS +0.031 ns, WHS +0.009 ns.
+  sets, 32-byte lines; AXI unchanged), and three RTL changes for timing on the CPU's critical
+  path: an equivalent form of the frontend redirect, the D-cache request select in `MEM.v`
+  taken from a register, and a second load/store right behind another one now enters EX when
+  the first completes (a registered signal) instead of on the D-cache's combinational tag hit
+  (`PipelineCtrl.v`; one more cycle for back-to-back loads/stores, same results). A
+  random-program test of the core is in `Platform/hw/tests/cpu` (`make -C
+  Platform/hw/tests/cpu test`). Post-route at 65 MHz: WNS +0.137 ns, WHS +0.013 ns.
 - Optional per-op cycle profile: `make -C Platform/sw all BUILD_DIR=$PWD/Platform/build/sw APP_DEFINES=-DTFLM_OP_PROFILE`.
 
 ### Custom memory layout
@@ -84,9 +95,11 @@ constant tensors only (never from input data). Each is filled by running the sam
 integer arithmetic for every possible int8 input, so the results are bit-exact:
 - `AAML_LAYERNORM` (`aaml_layernorm.cc`): per-node tables for SQUARED_DIFFERENCE,
   RSQRT, the gamma MUL, the two requantizing MULs, SUB, the final ADD, the fused residual
-  ADD, and integer thresholds that replace the MEAN rounding.
+  ADD, and integer thresholds that replace the MEAN rounding. The NPU job reads the same
+  tables: Prepare copies the small ones into one block and builds the descriptor.
 - `ADD` (`aaml_fast_binary.cc`): a 256×256 int8 table for int8 ADDs with ≥ 64 columns.
-- `SOFTMAX` (`softmax.cc`): exp() tables over the 256 possible `x - max` values.
+- `SOFTMAX` (`softmax.cc`): exp() tables over the 256 possible `x - max` values, copied into
+  one block together with the 256-entry scale table for the NPU job, and its descriptor.
 - `FULLY_CONNECTED` / `BATCH_MATMUL`: NPU descriptors, bias′ and requantization records
   (for BATCH_MATMUL with folded transposes, the strides come from the rewrite's constant
   input).

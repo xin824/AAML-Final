@@ -15,7 +15,7 @@
 
 `START` 回傳 `0=ACCEPTED`、`1=REJECT_BUSY`、`2=BAD_ARG`（descriptor 位址或長度不符）。一次只允許一筆工作；拒絕時不影響原本的工作。收到 DDR descriptor 後才發現的格式錯誤，由 `STATUS` 回報。
 
-`STATUS` 的 bits [7:0] 為 `0=IDLE`、`1=BUSY`、`2=DONE`、`3=ERROR`。在 `ERROR` 時，bits [15:8] 為 `1=descriptor 無效`、`2=AXI 讀取失敗`、`3=AXI 寫入失敗`、`4=cache coherence 失敗`；非 `ERROR` 時這欄為 0，bits [31:16] 固定為 0。發生錯誤時不使用 Y；NPU 收尾本次尚未完成的存取後才回報終止。終止狀態保留到下一筆 `START` 被受理。
+`STATUS` 的 bits [7:0] 為 `0=IDLE`、`1=BUSY`、`2=DONE`、`3=ERROR`。在 `ERROR` 時，bits [15:8] 為 `1=descriptor 無效`、`2=AXI 讀取失敗`、`3=AXI 寫入失敗`、`4=cache coherence 失敗`、`5=LAYERNORM 某列的 RSQRT 無定義`；非 `ERROR` 時這欄為 0，bits [31:16] 固定為 0。發生錯誤時不使用 Y；NPU 收尾本次尚未完成的存取後才回報終止。終止狀態保留到下一筆 `START` 被受理。
 
 ### START 不等待 GEMM
 
@@ -30,13 +30,36 @@ C 填寫 descriptor，NPU 自行讀取。格式是 24 個 little-endian 32-bit w
 | Word | 內容 |
 | --- | --- |
 | 0 | 版本，固定為 1 |
-| 1 | Flags：bit 0 為 W 的 DDR layout（0 = `[N][K]`，1 = `[K][N]`）；bit 1 為 Qparams 記錄數（0 = 共用一筆，1 = 每個輸出欄一筆）；其餘為 0 |
+| 1 | Flags：bit 0 為 W 的 DDR layout（0 = `[N][K]`，1 = `[K][N]`）；bit 1 為 Qparams 記錄數（0 = 共用一筆，1 = 每個輸出欄一筆）；bit 2 為 1 時是 LAYERNORM 工作、bit 4 為 1 時是 SOFTMAX 工作（見下表）；其餘為 0 |
 | 2–5 | 依序為 X、W、Y、Qparams 的位址 |
 | 6–9 | 依序為 `M, N, K, batch_count` |
 | 10–12 | 依序為 X、W、Y 的 row stride；W 依實體 layout 解讀 |
 | 13–15 | 依序為 X、W、Y 的 batch stride；X/W 的 batch stride 為 0 表示在各 batch 重用同一份資料 |
 | 16–20 | 依序為 `x_offset, w_offset, y_zero_point, clamp_min, clamp_max`，均為有號整數 |
 | 21–23 | 保留，固定為 0 |
+
+**LAYERNORM 工作**（flags bit 2 = 1；bit 3 = 1 表示輸入是殘差 `ADD(X, other)`）沿用同一個 96-byte descriptor，以下欄位改變意義，其餘必須為 0：
+
+| Word | 內容 |
+| --- | --- |
+| 2、3、4 | X、other（bit 3 = 0 時填 X）、Y 的位址 |
+| 5 | 小表區塊（4-byte 對齊，`2560 + n` bytes）：`int32 thr1[256]`、`int32 thr2[256]`、`int8 rsqtab[256]`、`uint8 rsqok[256]`、`uint8 idx[n]`（欄 c 使用 SUB 表的第幾列） |
+| 6、7、8 | 列數（1–125）、每列元素數 n（1–512）、SUB 表列數（1–256） |
+| 10、11、12 | X、other、Y 的 row stride；other 的 stride 為 0 表示所有列共用同一列 |
+| 13–19 | 依序為 ADD、SUB、MUL、最終 ADD、SQDIFF、`MUL(r, gamma)`、`MUL(mean, ·)` 的查找表位址（4-byte 對齊） |
+
+所有表都是 kernel 在 Prepare 用 TFLM 參考運算建好的 `[列][欄]` int8 表，索引為 int8 值 + 128；引擎只查表、加總和比較門檻，所以和 CPU kernel 逐 bit 相同。某列的 variance 沒有對應的 RSQRT（`rsqok = 0`）時以 `0x0503` 結束。
+
+**SOFTMAX 工作**（flags = 16）對 X 的每一列做 int8 softmax，使用以下欄位，其餘必須為 0：
+
+| Word | 內容 |
+| --- | --- |
+| 2、4 | X、Y 的位址 |
+| 5 | 表區塊（4-byte 對齊，2304 bytes）：`int32 exp0[256]`、`int32 exp_acc[256]`、`int8 lut[256]` |
+| 6、7 | 列數（1–65535）、每列元素數 n（1–256） |
+| 10、12 | X、Y 的 row stride |
+
+每列的運算和 TFLM 參考 softmax 相同：`y = lut[x + 128]`（沒有併入 MUL 時 `lut` 是恆等表）、`k = max(y) − y`、`s = Σ exp_acc[k]`，倒數 `r` 以 gemmlowp 的三次 Newton 疊代計算，輸出為 `min(127, RoundingDivideByPOT(SRDHM(exp0[k], r), 35 − clz(s)) − 128)`。`exp0` 與 `exp_acc` 是 kernel 在 Prepare 用參考運算對 256 種 `k` 算好的值，參考實作會略過的元素填 0。
 
 FC 的 `batch_count=1`，不使用 batch stride。本模型 BMM 的 8 個 heads 以 `batch_count=8` 表達，不把 heads 合併成 M。Y 不得與本次讀取的資料重疊；不同 batch 的 Y 也不得寫到相同 bytes。
 
@@ -84,6 +107,10 @@ v1 使用 **8×16 PE**。一個 weight slab 最多 64 個輸出欄（4 組 16 �
 | 合計（不含 Qparams、結果和控制） | 288 KiB |
 
 **PE 內是 output-stationary。** 同一個輸出在 K 方向的 INT32 partial sum 留在 PE；X 和 W 隨 K 送入。**片上有 weight reuse**：B 將一個 W slab 從 DDR 載入一次，重用於該 batch 的所有 M stripes，再換下一個 slab。Ping-pong slot 讓下一塊資料可在當前 tile 計算時載入。
+
+**LayerNorm 引擎（B，`npu_ln.v`）。** LAYERNORM 工作不用 PE，改把 4 張 64 KB 隨機查找表（殘差 ADD、SUB、`MUL(x, t127)`、最終 ADD）載入 GEMM 的 W 緩衝；每張表占 4 個 bank，因此每 cycle 每張表可查一次，彼此不衝突。每列依序：讀 X／other 查 ADD 表並加總 → 門檻二分搜尋得 mean → 讀該 mean 的 SQDIFF 列、每 cycle 4 個元素加總 → 二分搜尋得 variance 與 r → 讀該 r 的 `MUL(r, gamma)` 列 → 每 cycle 1 個元素查三張表輸出 Y。mean 與 r 和上一列相同時不重讀該列的表。GEMM 與 LayerNorm 共用讀寫 DMA，兩種工作不會同時執行。
+
+**SOFTMAX 引擎（B，`npu_softmax.v`）。** 每列四步：讀入時查 `lut` 並求最大值；每 cycle 4 個元素查 `exp_acc` 並加總；算倒數；每 cycle 輸出 1 個元素。倒數的 7 次乘法和每個輸出的乘法都送進 GEMM 的 requant 管線（SRDHM、RoundingDivideByPOT、加 zero-point、clamp 正好相同），不另外使用 DSP。兩個列緩衝交替使用，計算目前這一列時載入下一列。
 
 **載入和輸出都與計算重疊。** B 的 W 與 X 載入是兩條獨立的命令流（共用讀取埠）：X 優先，X 兩個 slot 都滿時由 W 填空檔，所以下一個 W slab 在目前 slab 計算時就載入。A 在一個 microtile 的 FLUSH 後把 partial sum 複製到輸出暫存，PE 立即接下一個 microtile，requant 與結果輸出和下一個 microtile 的計算同時進行；B 依每個 tile 的 context 收結果，W slot（含 Qparams）在該 slab 最後一個 tile 的結果輸出完才釋放。
 
