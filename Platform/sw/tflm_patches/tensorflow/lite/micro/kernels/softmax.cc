@@ -32,6 +32,15 @@ limitations under the License.
 #ifndef AAML_SOFTMAX_V2
 #define AAML_SOFTMAX_V2 1
 #endif
+// AAML_SOFTMAX_UNROLL: unroll the v2 per-element loops by 8.
+#ifndef AAML_SOFTMAX_UNROLL
+#define AAML_SOFTMAX_UNROLL 1
+#endif
+#if AAML_SOFTMAX_UNROLL
+#define AAML_SMX_UNROLL _Pragma("GCC unroll 8")
+#else
+#define AAML_SMX_UNROLL
+#endif
 
 namespace tflite {
 namespace {
@@ -225,6 +234,7 @@ void AamlSoftmaxInt8V2(const AamlSoftmaxData& d, const TfLiteEvalTensor* input,
     int32_t mx = -128;
     const int8_t* in;
     if (lut != nullptr && depth <= 1024) {
+      AAML_SMX_UNROLL
       for (int c = 0; c < depth; ++c) {
         const int32_t v = lut[row_in[c]];
         yrow[c] = static_cast<int8_t>(v);
@@ -233,9 +243,11 @@ void AamlSoftmaxInt8V2(const AamlSoftmaxData& d, const TfLiteEvalTensor* input,
       in = yrow;
     } else {
       in = row_in;
+      AAML_SMX_UNROLL
       for (int c = 0; c < depth; ++c) mx = in[c] > mx ? in[c] : mx;
     }
     int32_t sum_raw = 0;
+    AAML_SMX_UNROLL
     for (int c = 0; c < depth; ++c) sum_raw += exp_acc[mx - in[c]];
     int num_bits_over_unit;
     const int32_t scale = GetReciprocal(sum_raw, kAccumulationIntegerBits, &num_bits_over_unit);
@@ -243,6 +255,7 @@ void AamlSoftmaxInt8V2(const AamlSoftmaxData& d, const TfLiteEvalTensor* input,
     const int32_t mask = static_cast<int32_t>((1ll << e) - 1);
     const int32_t half = mask >> 1;
     const int64_t s64 = scale;
+    AAML_SMX_UNROLL
     for (int c = 0; c < depth; ++c) {
       // SaturatingRoundingDoublingHighMul for a, b >= 0 (no saturation case).
       const int32_t h = static_cast<int32_t>((s64 * exp0[mx - in[c]] + (1ll << 30)) >> 31);

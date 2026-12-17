@@ -48,6 +48,25 @@
 #ifndef AAML_LN_LUT
 #define AAML_LN_LUT 3
 #endif
+// AAML_LN_ARITH (needs AAML_LN_LUT >= 2): compute some steps with integer
+// arithmetic instead of a 64 KB table, to keep the random-access tables
+// inside the D-cache.  Bit 0: fused residual ADD, bit 1: final ADD,
+// bit 2: MUL(x, t127).  Same reference arithmetic, bit-exact.
+// AAML_LN_UNROLL: 1 (or 8) = unroll the per-element loops by 4 (or 8) and accumulate the
+// row sum while the fused residual ADD builds the row (one pass less).
+#ifndef AAML_LN_UNROLL
+#define AAML_LN_UNROLL 8
+#endif
+#if AAML_LN_UNROLL >= 8
+#define AAML_UNROLL _Pragma("GCC unroll 8")
+#elif AAML_LN_UNROLL
+#define AAML_UNROLL _Pragma("GCC unroll 4")
+#else
+#define AAML_UNROLL
+#endif
+#ifndef AAML_LN_ARITH
+#define AAML_LN_ARITH 0
+#endif
 
 namespace tflite {
 namespace {
@@ -124,6 +143,10 @@ struct LnData {
   bool other_row;        // kAddOther is one row broadcast to every row
   int8_t* addx;          // [kX value + 128][other + 128] = x
   int8_t* xrow;          // [n] current x row
+  int32_t ax_scf[256];   // fused ADD: rescaled full operand, index v + 128
+  int32_t ax_sco[256];   // fused ADD: rescaled other operand
+  Rq rq_x;               // fused ADD output requant
+  int32_t zo_x;
 #if AAML_LN_LUT >= 1
   int8_t* sqall;         // [mean + 128][x + 128] = SQDIFF(x, mean)
   int8_t* t127all;       // [r + 128][c] = MUL(r, gamma[c])
@@ -348,6 +371,19 @@ TfLiteStatus LnPrepare(TfLiteContext* context, TfLiteNode* node) {
         const int8_t a = static_cast<int8_t>(swap ? v : f), b = static_cast<int8_t>(swap ? f : v);
         d->addx[(f + 128) * 256 + v + 128] = BinOut(BinScale1(a, ap) + BinScale2(b, ap), ap);
       }
+    for (int v = -128; v < 128; ++v) {
+      const int8_t i = static_cast<int8_t>(v);
+      d->ax_scf[v + 128] = swap ? BinScale2(i, ap) : BinScale1(i, ap);
+      d->ax_sco[v + 128] = swap ? BinScale1(i, ap) : BinScale2(i, ap);
+    }
+    d->rq_x = Rq{aaml::MakeRequantSmallerThanOne(ap.mo, ap.so), ap.mo, ap.so};
+    d->zo_x = ap.out_off;
+#if !defined(__riscv)
+    for (int f = 0; f < 256; ++f)  // the arithmetic form equals the table
+      for (int v = 0; v < 256; ++v)
+        TF_LITE_ENSURE(context, Clamp8(aaml::Apply(d->ax_scf[f] + d->ax_sco[v], d->rq_x.f) +
+                                       d->zo_x) == d->addx[f * 256 + v]);
+#endif
     q[kX] = qxx;  // the LayerNorm sees x's quantization
 #else
     MicroPrintf("AAML_LAYERNORM: fused ADD needs AAML_LN_LUT >= 1");
@@ -581,22 +617,54 @@ TfLiteStatus LnEvalLut(TfLiteContext* context, TfLiteNode* node) {
   const int32_t* add_sc1 = d->add_sc1 + 128;
   const int32_t* add_sc2 = d->add_sc2 + 128;
 #endif
+#if AAML_LN_ARITH & 6
+  const int32_t zx = d->m128.z1, z127 = d->m128.z2, zo128 = d->m128.zo;
+  const int32_t zo = d->add.out_off;
+  const Rq rq_add = d->rq_add, rq128 = d->rq128;
+  const int32_t* add_sc1 = d->add_sc1 + 128;
+  const int32_t* add_sc2 = d->add_sc2 + 128;
+#endif
   const int8_t* other = nullptr;
   const int8_t* const addx = d->fused_add ? d->addx + 128 * 256 + 128 : nullptr;
   if (d->fused_add) other = micro::GetTensorData<int8_t>(micro::GetEvalInput(context, node, kAddOther));
   for (int r = 0; r < rows; ++r, y += n) {
     const int8_t* x;
+    int32_t sum = 0;
     if (addx) {
       const int8_t* fr = xin + r * n;
       const int8_t* orow = d->other_row ? other : other + r * n;
       int8_t* xr = d->xrow;
+#if AAML_LN_ARITH & 1
+      const int32_t* scf = d->ax_scf + 128;
+      const int32_t* sco = d->ax_sco + 128;
+      const Rq rq_x = d->rq_x;
+      const int32_t zo_x = d->zo_x;
+      for (int c = 0; c < n; ++c)
+        xr[c] = static_cast<int8_t>(Clamp8(AAML_RQ(scf[fr[c]] + sco[orow[c]], rq_x, d) + zo_x));
+#else
+#if AAML_LN_UNROLL
+      AAML_UNROLL
+      for (int c = 0; c < n; ++c) {
+        const int32_t v = addx[fr[c] * 256 + orow[c]];
+        xr[c] = static_cast<int8_t>(v);
+        sum += v;
+      }
+#else
       for (int c = 0; c < n; ++c) xr[c] = addx[fr[c] * 256 + orow[c]];
+#endif
+#endif
       x = xr;
     } else {
       x = xin + r * n;
     }
-    int32_t sum = 0;
+#if AAML_LN_UNROLL && !(AAML_LN_ARITH & 1)
+    if (!addx) {
+      AAML_UNROLL
+      for (int c = 0; c < n; ++c) sum += x[c];
+    }
+#else
     for (int c = 0; c < n; ++c) sum += x[c];
+#endif
 #if AAML_LN_LUT >= 3
     const int8_t mean = MeanFast(sum, d->thr1);
 #else
@@ -604,6 +672,7 @@ TfLiteStatus LnEvalLut(TfLiteContext* context, TfLiteNode* node) {
 #endif
     const int8_t* sqtab = d->sqall + (mean + 128) * 256 + 128;
     int32_t sum2 = 0;
+    AAML_UNROLL
     for (int c = 0; c < n; ++c) sum2 += sqtab[x[c]];
 #if AAML_LN_LUT >= 3
     const int8_t var = MeanFast(sum2, d->thr2);
@@ -617,6 +686,7 @@ TfLiteStatus LnEvalLut(TfLiteContext* context, TfLiteNode* node) {
     const int8_t rs = d->rsqtab[var + 128];
     const int8_t* t127 = d->t127all + (rs + 128) * n;
     const int8_t* t129tab = d->t129all + (mean + 128) * 256 + 128;
+    AAML_UNROLL
     for (int c = 0; c < n; ++c) {
       const int32_t t7 = t127[c];
       const int32_t t130 = subtab[sub_row[c] + t129tab[t7]];
@@ -625,8 +695,17 @@ TfLiteStatus LnEvalLut(TfLiteContext* context, TfLiteNode* node) {
       y[c] = static_cast<int8_t>(
           Clamp8(AAML_RQ(add_sc1[t128] + add_sc2[t130], rq_add, d) + zo));
 #else
+#if AAML_LN_ARITH & 4
+      const int32_t t128 = Clamp8(zo128 + AAML_RQ((x[c] - zx) * (t7 - z127), rq128, d));
+#else
       const int32_t t128 = mul128[t7 * 256 + x[c]];
+#endif
+#if AAML_LN_ARITH & 2
+      y[c] = static_cast<int8_t>(
+          Clamp8(AAML_RQ(add_sc1[t128] + add_sc2[t130], rq_add, d) + zo));
+#else
       y[c] = addtab[t128 * 256 + t130];
+#endif
 #endif
     }
   }

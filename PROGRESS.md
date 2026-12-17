@@ -162,3 +162,18 @@ make -C Platform/hw/tests/npu test
   - NPU 壓力測試與「非對齊 store 緊接 `START`」race 測試各 48/48 正確；平台測試結果和之前相同（只有已知的 NPU stub check）。
 - 每種 op（test 0，profiling build）：LAYERNORM 91.6M→**78.6M**、TRANSPOSE 6.4M→5.8M，其餘持平。LayerNorm 每個元素的隨機表工作集約 192 KB，仍大於 128 KiB；若 C 改用較小的表組合，讓工作集放得進 128 KiB，還能再省。
 - hold 餘量只剩 +0.003 ns：之後任何 RTL 修改都要重跑 build，確認 WNS／WHS ≥ 0。
+
+**C：配合 128 KiB D-cache 的 LayerNorm／SOFTMAX 調整（2026-12-17）**：硬體用 B 的 `d35bf7a`（本機重新 build：WNS +0.134 ns、WHS +0.003 ns，上板 5/5 PASS、681,149,584 cycles，和 B 的結果一致）。每一項單獨上板量測（profiling build，test 0），全部在 host_sim 對原始模型 5 筆 public + 30 筆隨機輸入 BIT-EXACT。
+
+| 項目 | LAYERNORM | 每筆總 cycles | 結果 |
+| --- | --- | --- | --- |
+| 起點（128 KiB D-cache） | 78.7M | 136.2M | |
+| 殘差 ADD 改用整數運算（不查 64 KB 表） | 102.0M | 159.6M | 不保留（變慢） |
+| 最後的 ADD 改用整數運算 | 103.2M | 160.7M | 不保留（變慢） |
+| 兩者都改 | 126.5M | 184.1M | 不保留（變慢） |
+| LayerNorm 迴圈展開 4 次，row 總和併入殘差 ADD 那一趟 | 62.5M | 120.0M | 改用 8 次 |
+| **LayerNorm 迴圈展開 8 次** | **61.2M** | **118.8M** | 保留（`AAML_LN_UNROLL=8`） |
+| **SOFTMAX 迴圈展開 8 次**（SOFTMAX 17.8M→16.4M） | 61.2M | **117.3M** | 保留（`AAML_SOFTMAX_UNROLL=1`） |
+
+- 分析：模擬器量到 LayerNorm 每筆 43.9M 個指令、板上 78.7M cycles（CPI 1.79），每個元素約 46 個指令。把查表換成整數運算反而更慢，表示加大 cache 後瓶頸已經不在 miss，而在指令數；迴圈展開主要省下指標遞增和分支。
+- 最終驗證：`make sw_build` 預設 build，先把 DDR 填 `0xFF` 再跑：**5/5 PASS，共 586,615,438 cycles**（每筆約 117.3M）。比 128 KiB 起點的 681.1M 快 13.9%，比模板 263.12G 約快 449×。
