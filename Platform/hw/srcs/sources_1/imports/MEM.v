@@ -67,18 +67,6 @@ module MEM
     // admission/load-use interlocks ------------------------------------
     ,output          mem_busy_o         // high from dispatch until mem_writeback_valid_o
 
-    // High whenever the in-flight access is a fast-path op that is ALSO
-    // known to be a cache hit -- i.e. guaranteed to retire on a fixed,
-    // 1-cycle-away schedule, unlike a miss (unknown duration) or a slow-path
-    // op. Lets PipelineCtrl.v admit a second mem op back-to-back instead of
-    // fully serializing, without needing any new in-flight tracking: by the
-    // time the second op's own request reaches dcache_pro.v, the first one
-    // has already vacated EX_MEM_Reg on the exact same schedule (see
-    // Backend_top.v's mem_writeback_valid_i-gated drain), so no extra buffer
-    // slot is needed for this specific case the way an independent non-mem
-    // instruction needs one.
-    ,output          mem_confirmed_hit_o
-
     // ---- dcache_pro.v -----------------------------------------------------
     ,output  [31:0]  dcache_daddr_o
     ,output  [31:0]  dcache_data_o
@@ -236,27 +224,6 @@ always @(posedge clk_i or negedge rst_i) begin
     else if (mem_fast_active & dcache_resp_valid_i)
         mem_fast_active <= 1'b0;
 end
-
-// ---- confirmed-hit pulse for the back-to-back-mem-op admission relax ------
-// Deliberately a single-cycle pulse, exactly the one cycle dcache_hit_i
-// genuinely describes *this* access (dispatch_is_fast; a miss immediately
-// takes cs out of IDLE and hit_i stops being meaningful afterward) -- NOT
-// held for the rest of the in-flight window the way mem_fast_active is.
-//
-// This matters for more than just "when is it known": EX_MEM_Reg only has
-// one slot, so at most ONE second mem op can ever be let in ahead of the
-// first one's own drain. A second mem op admitted off this pulse lands in EX
-// exactly one cycle later, i.e. on the very cycle the first op's
-// mem_writeback_valid_i fires and frees EX_MEM_Reg (see PipelineCtrl.v's
-// mem_hold) -- a perfect handoff. If this stayed asserted for the whole
-// mem_fast_active window instead, it would keep admitting a THIRD, FOURTH...
-// mem op on every subsequent cycle before the second one has even reached
-// EX_MEM_Reg, with nowhere for their results to go (mem ops are deliberately
-// excluded from the pending buffer -- see buffer_wr_en's ~EX_is_mem_op mask
-// in Backend_top.v) -- silently dropping them. Confirmed by simulation: the
-// held version does exactly this and loses a third back-to-back load's
-// result; the single-cycle pulse throttles to one admission per handoff.
-assign mem_confirmed_hit_o = dispatch_is_fast & dcache_hit_i;
 
 // ---- request-side mux: fast path drives dcache_pro.v, holding the address
 // for the whole in-flight window (needed for a HIT specifically: dcache_pro's

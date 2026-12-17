@@ -65,15 +65,6 @@ module PipelineCtrl(
     // earlier one is still draining.
     input  wire ID_is_mem_op_i,
 
-    // High while the in-flight mem access is a fast-path op confirmed to be
-    // a cache hit (MEM.v's mem_confirmed_hit_o): it retires on a fixed,
-    // known schedule (one cycle away), so a second mem op can be admitted
-    // right behind it instead of waiting for the full round trip -- riding
-    // the same drain timing mem_writeback_valid_i already gives EX_MEM_Reg,
-    // no separate buffer slot needed. A miss (unknown duration) or a
-    // slow-path op never sets this, so they still fully serialize.
-    input  wire mem_confirmed_hit_i,
-
     // Whether the candidate in ID reads the pending load's own destination
     // register (a genuine load-use hazard): letting it into EX now would read
     // a stale regfile value with no forwarding source, since EX_MEM_Reg's
@@ -125,15 +116,21 @@ assign EX_en    = ~EX_own_stall;
 // Admission blocks on a live mem access if there is nowhere for a second
 // result to go (buffer already full), OR if the candidate genuinely needs
 // the pending load's not-yet-existing result (ID_load_use_hazard_i), OR if
-// the candidate is itself a mem op AND the in-flight one isn't a confirmed
-// hit -- MEM.v admits only one request at a time regardless of the buffer,
-// UNLESS mem_confirmed_hit_i says the in-flight one is retiring on a known,
-// fixed schedule, in which case a second mem op can ride that same timing
-// (see mem_confirmed_hit_i above). Otherwise (buffer empty, candidate is
-// non-mem and independent, or candidate is mem and the in-flight one is a
-// confirmed hit) admission proceeds even with mem_busy_i high.
+// the candidate is itself a mem op and the in-flight one has not completed --
+// MEM.v admits only one request at a time regardless of the buffer. A second
+// mem op is admitted on the completion cycle (mem_done): it reaches EX one
+// cycle later, when MEM.v is idle and EX_MEM_Reg is free. Otherwise (buffer
+// empty, candidate is non-mem and independent) admission proceeds even with
+// mem_busy_i high.
+//
+// mem_done comes from registers (the D-cache's response valid). An earlier
+// version admitted the second mem op one cycle sooner, on the D-cache's
+// combinational tag-compare hit; that put tag lookup -> admission -> the
+// frontend buffer's clock enables in one cycle, the critical path of the
+// whole SoC (WNS -0.65 ns at 65 MHz once the NPU grew).
+wire mem_done = mem_busy_reg_i & mem_writeback_valid_i;
 wire admit_stall = EX_own_stall |
-    (mem_busy_i & (buffer_valid_i | (ID_is_mem_op_i & ~mem_confirmed_hit_i) | ID_load_use_hazard_i));
+    (mem_busy_i & (buffer_valid_i | (ID_is_mem_op_i & ~mem_done) | ID_load_use_hazard_i));
 
 // EX_clear normally only squashes a wrong-path instruction after a redirect.
 // It also has to fire here whenever admission is blocked (above): with
@@ -147,29 +144,18 @@ wire admit_stall = EX_own_stall |
 // mem_busy_i: EX must NOT bubble merely because mem is busy any more, since
 // an admitted independent instruction has to be free to keep computing.
 assign EX_clear = redirect_flush |
-    (mem_busy_i & (buffer_valid_i | (ID_is_mem_op_i & ~mem_confirmed_hit_i) | ID_load_use_hazard_i));
+    (mem_busy_i & (buffer_valid_i | (ID_is_mem_op_i & ~mem_done) | ID_load_use_hazard_i));
 
 // RAS-only clear: a pessimistic (never-less-restrictive) version of EX_clear
-// that drops the ~mem_confirmed_hit_i qualifier. mem_confirmed_hit_i only
-// ever RELAXES admission (lets a second mem op ride a confirmed hit's known,
-// fixed schedule) -- treating it as always-0 here can only make ras_clear_o
-// fire on a superset of the cycles the real EX_clear does, so RAS can never
-// double-fire (push/pop/predict twice) on a stale/frozen ID cycle the real
-// admission would have allowed through (see RAS.v's header comment for why
-// that would be unsafe). The only cost is a missed RAS push/predict on the
-// rare cycle a genuine call/return sits in ID at the exact moment a second
-// mem op is riding the confirmed-hit relaxation -- Backend_top.v's
-// EX_jalr_mispredicted already treats a stale/wrong RAS stack entry as a
-// safe, guaranteed-flush fallback, so this can only ever cost a prediction
-// opportunity, never a wrong execution result.
-//
-// The real payoff: mem_confirmed_hit_i is computed off dcache_hit_i, which
-// has to walk the dcache's tag/valid-array compare first -- the one deep,
-// slow term in this whole expression. Every other term here (buffer_valid_i,
-// ID_is_mem_op_i, ID_load_use_hazard_i, mem_busy_i) is a plain registered
-// bit. Dropping it removes that entire dcache-tag-compare depth from RAS's
-// clear/predict_valid_o/redirect_valid_o cone, which otherwise lands
-// directly on the frontend instruction buffer's wide CE fanout.
+// that drops the ~mem_done qualifier. mem_done only ever RELAXES admission --
+// treating it as always-0 here can only make ras_clear_o fire on a superset
+// of the cycles the real EX_clear does, so RAS can never double-fire
+// (push/pop/predict twice) on a stale/frozen ID cycle the real admission
+// would have allowed through (see RAS.v's header comment for why that would
+// be unsafe). It costs nothing: the dropped term only concerns a mem op in
+// ID, which is never a call or return. Every term left is a plain registered
+// bit, which keeps RAS's clear/predict_valid_o/redirect_valid_o cone short
+// (it lands directly on the frontend instruction buffer's wide CE fanout).
 assign ras_hold_o  = mem_busy_i & (buffer_valid_i | ID_is_mem_op_i | ID_load_use_hazard_i);
 assign ras_clear_o = redirect_flush | ras_hold_o;
 

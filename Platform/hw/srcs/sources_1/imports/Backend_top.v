@@ -215,7 +215,6 @@ PipelineCtrl m_PipelineCtrl(
     .mem_busy_i     (mem_pending_now_or_soon), .mem_busy_reg_i (mem_busy),
     .mem_writeback_valid_i (mem_writeback_valid),
     .buffer_valid_i (buffer_pending_now_or_soon), .ID_is_mem_op_i (ID_is_mem_op),
-    .mem_confirmed_hit_i (mem_confirmed_hit),
     .ID_load_use_hazard_i (ID_reads_pending_load),
     .ras_redirect_valid_i (ras_predict_valid),
 
@@ -254,11 +253,8 @@ Decode m_ID(
 // en reuses EX_en so the stack only mutates -- and ras_predict_valid only
 // pulses -- on the exact cycle ID's content is genuinely captured into EX
 // (see RAS.v's header comment). clear uses ras_clear, a pessimistic version
-// of EX_clear with the mem_confirmed_hit_i-dependent (dcache-tag-compare-
-// depth) term dropped -- see PipelineCtrl.v's ras_clear_o comment for the
-// safety argument (never less restrictive than EX_clear, so no double-fire
-// risk; the only cost is an occasional missed prediction, never a wrong
-// execution result, since EX_jalr_mispredicted's fallback still applies).
+// of EX_clear -- see PipelineCtrl.v's ras_clear_o comment for the safety
+// argument (never less restrictive than EX_clear, so no double-fire risk).
 RAS m_RAS(
     .clk        (clk), .rst_n      (rst_n),
     .en         (EX_en), .clear      (ras_clear),
@@ -279,13 +275,8 @@ PipelineRegister #(.WIDTH(1)) m_ID_pred_taken (
 
 // Whether the instruction currently sitting in ID (the next admission
 // candidate) is itself a mem op -- PipelineCtrl needs this to keep blocking
-// admission of a second mem op while an earlier one is still in flight,
-// UNLESS the earlier one is a confirmed cache hit (mem_confirmed_hit, see
-// MEM.v): a hit retires on a fixed, known schedule, so a second mem op can
-// ride the exact same drain timing the buffer-based non-mem relaxation
-// already uses, without needing its own buffer slot. A miss still fully
-// serializes, since its duration is unknown. Gated on ID_pc_valid_out so a
-// bubble/invalid ID slot never reads as a false positive.
+// admission of a second mem op until an earlier one completes. Gated on
+// ID_pc_valid_out so a bubble/invalid ID slot never reads as a false positive.
 wire ID_is_mem_op = ID_pc_valid_out & (mem_wr_en | mem_rd_en |
     (mem_ctrl[1:0] == 2'b11) | (mem_ctrl[2:1] == 2'b11));
 
@@ -462,14 +453,9 @@ wire        pending_mem_cacheable;
 // a second result while buffer_valid is set, so this is defensive, not
 // load-bearing). Drain the moment mem frees EX_MEM_Reg back up.
 //
-// ~EX_is_mem_op: a second mem op admitted via the confirmed-hit relaxation
-// (see ID_is_mem_op_i/mem_confirmed_hit_i in PipelineCtrl.v) also produces a
-// genuine EX_has_result while mem_busy is still 1 for the FIRST op -- but it
-// must never land in this buffer. It has its own dedicated drain timing
-// (rides mem_writeback_valid_i straight into normal_capture, see
-// PipelineCtrl.v's mem_hold), and this buffer only ever holds one slot's
-// worth of a non-mem result at a time; without this mask the second mem op
-// would wrongly consume that slot instead.
+// ~EX_is_mem_op: defensive. Admission never puts a second mem op in EX while
+// mem_busy is still 1 for the first one (PipelineCtrl.v's mem_done), and this
+// buffer only ever holds a non-mem result.
 wire buffer_wr_en = mem_busy & EX_has_result & ~buffer_valid & ~EX_is_mem_op;
 wire buffer_drain = buffer_valid & ~mem_busy;
 
@@ -615,10 +601,6 @@ wire        mem_writeback_valid;
 // since EX_MEM_Reg now stays frozen on that same info for the whole window.
 wire        mem_busy;
 
-// High while the in-flight access is a fast-path op confirmed to be a cache
-// hit -- lets PipelineCtrl.v admit a second mem op back-to-back instead of
-// fully serializing (see MEM.v's mem_confirmed_hit_o header comment).
-wire        mem_confirmed_hit;
 wire [31:0] dcache_in_value_i;
 wire        dcache_in_valid_i;
 wire        dcache_hit_o;
@@ -641,7 +623,6 @@ MEM m_MEM (
     .mem_hit_o             (mem_hit),
 
     .mem_busy_o          (mem_busy),
-    .mem_confirmed_hit_o (mem_confirmed_hit),
 
     .dcache_daddr_o      (mem_dcache_daddr), .dcache_data_o       (mem_dcache_data),
     .dcache_mask_o       (mem_dcache_mask), .dcache_req_rd_o     (mem_dcache_req_rd),
