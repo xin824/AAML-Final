@@ -190,3 +190,27 @@ make -C Platform/hw/tests/npu test
 
 - 最終驗證：`make sw_build` 預設 build，先把 DDR 填 `0xFF` 再跑：**5/5 PASS，共 560,820,873 cycles**（每筆約 112.2M），比 `a75456d` 的 586.6M 快 4.4%。
 - FC（NPU）量測：`APP_DEFINES="-DTFLM_OP_PROFILE -DNPU_JOB_PROF"` 會在每筆 test 後印出每種矩陣大小的 NPU 工作 cycles（預設 build 不含這段）。目前每筆 NPU 合計 29.4M，主要損失是換 W slab 時的等待（約 4.2M）和 tile 輸出時陣列閒置（約 4.5M）。
+
+**B：TRANSPOSE 併入 BATCH_MATMUL、NPU 載入／輸出重疊（2026-12-17）**：起點是 C 的 `2b01c88`。以下全部在同一塊板子、預設 `make run` 韌體、65 MHz 量測，5/5 PASS。
+
+| 項目 | 5 筆 cycles | 相對 `2b01c88` |
+| --- | --- | --- |
+| C `2b01c88`（HEAD bitstream；C 自測 560.8M，差約 0.8%） | 565,073,499 | |
+| + TRANSPOSE 併入 BATCH_MATMUL（純軟體） | 533,238,229 | −5.6% |
+| + NPU 載入／輸出與計算重疊、`MEM.v` timing 修正（新 bitstream） | **499,935,341** | **−11.5%** |
+
+整合後的 main 重新 build 再跑一次為 500,256,767（差 0.06%）。相對今天的 HEAD `d35bf7a`（681,182,614）快 26.6%，每筆約 100M cycles。
+
+- 軟體（host_sim 對原始模型 5 筆 public + 30 筆隨機輸入 BIT-EXACT）：
+  - `rewrite_model` 新增 TRANSPOSE (0,2,1,3) 併入 BATCH_MATMUL：Q、K、V 輸入與 P·V 輸出不再轉置，NPU 以 row stride `heads·d`、head（batch）stride `d` 直接讀寫 `[token][head][d]`；BATCH_MATMUL 多一個 int32 常數輸入標記哪些運算元保留原排列（`batch_matmul.cc` `PrepareFolded`）。模型剩 72 個 op，沒有 TRANSPOSE 和 ADD。
+  - `rewrite_model` 的 `LiveProducer` 對 rewrite 新增的常數 tensor 回傳 -1（原本會讀超出 `producer` 範圍）。
+- NPU（Verilator `make -C Platform/hw/tests/npu test` 全部 PASS）：
+  - B `npu_dispatch.v`：W 與 X 載入分成兩條命令流（X 優先，X slot 滿時由 W 填空檔），下一個 W slab 在目前 slab 計算時就載入；送 tile 與收結果分開，每個 tile 有一筆 context（Y 位址、寬度、是否為 slab 最後一個 tile）。
+  - A `npu_gemm.v`：FLUSH 後把 partial sum 複製到輸出暫存，PE 立即接下一個 microtile，requant 與結果輸出和下一個 microtile 重疊；Q slot 鎖到最後一個結果進入 requant pipeline。`gemm_test.cc` 依新約定調整（`tile_ready` 可早於 `tile_done`）。
+  - 這兩項對應 C 用 `NPU_JOB_PROF` 量到的損失（換 W slab 等待約 4.2M、tile 輸出時陣列閒置約 4.5M）。模擬：125×512×512 FC 413,832 → **288,702** cycles；QK（8 heads）229,362 → 128,742；P·V（8 heads）198,918 → 106,038。
+- CPU timing：`MEM.v` 的 D-cache 位址／資料／mask 改由暫存器 `slow_active` 選擇（不再等 fast-path 解碼），只在 D-cache 不使用位址的 cycle 與原本不同。只改 NPU 時，CPU 的 D-cache hit 路徑因布局改變而失敗（WNS -0.370 ns）；加上此修正後 **WNS +0.031 ns、WHS +0.009 ns**，0 條違規。餘量很小，之後任何 RTL 修改都要重跑 build 確認。
+- 上板驗證（新 bitstream）：Golden 5/5 PASS；平台測試和之前相同（只有已知的 NPU stub check）；NPU 壓力測試與「非對齊 store 緊接 `START`」race 測試各 48/48 正確。
+- 每種 op（test 0，profiling build）：LAYERNORM 60.0M、FC **21.4M**、SOFTMAX 16.9M、BATCH_MATMUL 0.9M，TRANSPOSE 與 ADD 已不存在；合計 **99.9M**（C 在 `2b01c88` 量到 112.1M）。
+- 試過但不保留：
+  - 另一版 LayerNorm（一次讀 4 byte、`MUL(x, t127)` 用 `mulhsu` 計算、`SUB` 列快取）與 SOFTMAX 輸出改用 `mulhu`：LayerNorm 每筆 67.2M，比 C 的 60.2M 慢，改用 C 的版本。
+  - 70 MHz：瓶頸是 D-cache tag（2048 深 LUTRAM）→ hit → 前端 admission 的單一 cycle 路徑，要 4-way 化 cache 或延後 admission 才能解，代價大於 7.7% 的時脈收益。

@@ -37,6 +37,12 @@ never on input values, and are mathematically equivalent for any input:
    arithmetic) given to SOFTMAX as a second input; the softmax kernel looks values up.
 6. **RESHAPE folding.** RESHAPEs next to a `TRANSPOSE` with perm (0,2,1,3) only change
    dims, not bytes, so they are removed and the transpose reads/writes the reshaped view.
+7. **TRANSPOSE → BATCH_MATMUL.** A (0,2,1,3) `TRANSPOSE` that feeds a BATCH_MATMUL operand
+   (Q, K, V) or reads its result (P·V) only reorders `[token][head][d]` ↔ `[head][token][d]`.
+   It is removed, and the BATCH_MATMUL gets a small int32 constant input that marks which
+   operands keep the `[token][head][d]` layout; the NPU reads/writes them in place with
+   row stride `heads·d` and head (batch) stride `d` (descriptor strides, `DESIGN.md`).
+   No TRANSPOSE or ADD op is left in the model.
 
 Verification: outputs are bit-identical to the original model on the 5 public tests and
 30 random inputs (`host_sim`, see `Platform/sw/host_sim/README.md`).
@@ -53,7 +59,16 @@ Verification: outputs are bit-identical to the original model on the 5 public te
   `npu_gemm.v`): each X/W bank of the GEMM local buffer is split into 4 byte lanes so a
   32-bit AXI word is written in one cycle at any alignment. AXI interface, descriptor ABI,
   clock (65 MHz) and memory map are unchanged; Verilator tests in `Platform/hw/tests/npu`
-  pass (`make -C Platform/hw/tests/npu test`), post-route WNS +0.265 ns / WHS +0.011 ns.
+  pass (`make -C Platform/hw/tests/npu test`).
+- **NPU loads and outputs overlap the computation** (`npu_dispatch.v`, `npu_gemm.v`): W and X
+  loads are two command streams sharing the read port, so the next W slab loads while the
+  current one is used; the GEMM copies each microtile's sums out of the PE array after its
+  drain and starts the next microtile while the results are requantized and written.
+  Descriptor ABI, AXI interface and clock are unchanged.
+- **CPU micro-architecture (TA Q&A: allowed)**: D-cache enlarged to 128 KiB (2 ways × 2048
+  sets, 32-byte lines; AXI unchanged), and two timing-only RTL changes on the CPU's critical
+  path (an equivalent form of the frontend redirect, and the D-cache request select in
+  `MEM.v` taken from a register). Post-route at 65 MHz: WNS +0.031 ns, WHS +0.009 ns.
 - Optional per-op cycle profile: `make -C Platform/sw all BUILD_DIR=$PWD/Platform/build/sw APP_DEFINES=-DTFLM_OP_PROFILE`.
 
 ### Custom memory layout
@@ -72,7 +87,9 @@ integer arithmetic for every possible int8 input, so the results are bit-exact:
   ADD, and integer thresholds that replace the MEAN rounding.
 - `ADD` (`aaml_fast_binary.cc`): a 256×256 int8 table for int8 ADDs with ≥ 64 columns.
 - `SOFTMAX` (`softmax.cc`): exp() tables over the 256 possible `x - max` values.
-- `FULLY_CONNECTED` / `BATCH_MATMUL`: NPU descriptors, bias′ and requantization records.
+- `FULLY_CONNECTED` / `BATCH_MATMUL`: NPU descriptors, bias′ and requantization records
+  (for BATCH_MATMUL with folded transposes, the strides come from the rewrite's constant
+  input).
 
 ### Custom operator
 `AAML_LAYERNORM` (custom op, `tflm_patches/.../aaml_layernorm.cc`) replaces each LayerNorm
