@@ -118,6 +118,57 @@ int npu_desc_build(NpuDesc* d, const NpuGemmParams* p, const void* w,
   return 0;
 }
 
+int npu_ln_desc_build(NpuDesc* d, const NpuLnParams* p) {
+  memset(d, 0, sizeof(*d));
+  const void* tables[] = {p->addx,   p->subtab,  p->mul128, p->addtab,
+                          p->sqall,  p->t127all, p->t129all, p->small};
+  uint32_t addr[8];
+  for (int i = 0; i < 8; ++i) {
+    addr[i] = npu_addr(tables[i]);
+    if (i == 0 && !p->fused_add) addr[i] = 0;
+    else if (!addr[i] || (addr[i] & 3u)) return -1;
+  }
+  if (p->rows < 1 || p->rows > 125 || p->n < 1 || p->n > 512 || p->sub_rows < 1 ||
+      p->sub_rows > 256 || p->x_stride < p->n || p->y_stride < p->n ||
+      (p->other_stride != 0 && p->other_stride < p->n) || ((uintptr_t)d & 3u))
+    return -1;
+  uint32_t* v = d->w;
+  v[NPU_D_VERSION] = NPU_DESC_VERSION;
+  v[NPU_D_FLAGS] = NPU_FLAG_LAYERNORM | (p->fused_add ? NPU_FLAG_LN_ADD : 0u);
+  v[NPU_LN_D_SMALL_ADDR] = addr[7];
+  v[NPU_D_M] = (uint32_t)p->rows;
+  v[NPU_D_N] = (uint32_t)p->n;
+  v[NPU_LN_D_SUB_ROWS] = (uint32_t)p->sub_rows;
+  v[NPU_D_X_ROW_STRIDE] = (uint32_t)p->x_stride;
+  v[NPU_LN_D_OTHER_STRIDE] = p->fused_add ? (uint32_t)p->other_stride : 0u;
+  v[NPU_D_Y_ROW_STRIDE] = (uint32_t)p->y_stride;
+  v[NPU_LN_D_ADDX_ADDR] = addr[0];
+  v[NPU_LN_D_SUB_ADDR] = addr[1];
+  v[NPU_LN_D_MUL_ADDR] = addr[2];
+  v[NPU_LN_D_ADD_ADDR] = addr[3];
+  v[NPU_LN_D_SQ_ADDR] = addr[4];
+  v[NPU_LN_D_T127_ADDR] = addr[5];
+  v[NPU_LN_D_T129_ADDR] = addr[6];
+  return 0;
+}
+
+int npu_sm_desc_build(NpuDesc* d, const NpuSoftmaxParams* p) {
+  memset(d, 0, sizeof(*d));
+  const uint32_t tables = npu_addr(p->tables);
+  if (!tables || (tables & 3u) || p->rows < 1 || p->rows > 65535 || p->n < 1 ||
+      p->n > 256 || p->x_stride < p->n || p->y_stride < p->n || ((uintptr_t)d & 3u))
+    return -1;
+  uint32_t* v = d->w;
+  v[NPU_D_VERSION] = NPU_DESC_VERSION;
+  v[NPU_D_FLAGS] = NPU_FLAG_SOFTMAX;
+  v[NPU_SM_D_TABLE_ADDR] = tables;
+  v[NPU_D_M] = (uint32_t)p->rows;
+  v[NPU_D_N] = (uint32_t)p->n;
+  v[NPU_D_X_ROW_STRIDE] = (uint32_t)p->x_stride;
+  v[NPU_D_Y_ROW_STRIDE] = (uint32_t)p->y_stride;
+  return 0;
+}
+
 static void print_desc(const char* why, const NpuDesc* d, uint32_t code) {
   const uint32_t* v = d->w;
   printf("npu: %s (code 0x%lx) desc@%p flags=%lu M=%lu N=%lu K=%lu batch=%lu "
@@ -133,7 +184,8 @@ int npu_run(NpuDesc* d, const void* x, const void* w, void* y) {
   d->w[NPU_D_X_ADDR] = npu_addr(x);
   d->w[NPU_D_Y_ADDR] = npu_addr(y);
   if (w) d->w[NPU_D_W_ADDR] = npu_addr(w);
-  if (!d->w[NPU_D_X_ADDR] || !d->w[NPU_D_Y_ADDR] || !d->w[NPU_D_W_ADDR]) {
+  const int has_w = !(d->w[NPU_D_FLAGS] & NPU_FLAG_SOFTMAX);  // one input only
+  if (!d->w[NPU_D_X_ADDR] || !d->w[NPU_D_Y_ADDR] || (has_w && !d->w[NPU_D_W_ADDR])) {
     print_desc("X/W/Y address not usable", d, 0);
     return -1;
   }

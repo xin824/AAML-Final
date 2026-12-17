@@ -20,6 +20,8 @@ uint32_t npu_sw_model_op(uint32_t funct7, uintptr_t rs1, uintptr_t rs2);
 
 // Runs one descriptor synchronously.  Returns 0 or an NPU_ERR_* code.
 uint32_t npu_sw_gemm(const uint32_t* desc);
+uint32_t npu_sw_layernorm(const uint32_t* desc);  // NPU_FLAG_LAYERNORM jobs
+uint32_t npu_sw_softmax(const uint32_t* desc);    // NPU_FLAG_SOFTMAX jobs
 
 // TFLM MultiplyByQuantizedMultiplier (double rounding), standalone copy.
 int32_t npu_requant(int32_t acc, int32_t mult, int32_t shift);

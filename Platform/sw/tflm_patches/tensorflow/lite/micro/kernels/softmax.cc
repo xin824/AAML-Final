@@ -15,6 +15,9 @@ limitations under the License.
 
 #include "tensorflow/lite/micro/kernels/softmax.h"
 
+#include <string.h>
+
+#include "npu_driver.h"
 #include "tensorflow/lite/c/builtin_op_data.h"
 #include "tensorflow/lite/c/common.h"
 #include "tensorflow/lite/kernels/internal/common.h"
@@ -48,6 +51,19 @@ limitations under the License.
 #else
 #define AAML_SMX_UNROLL
 #endif
+
+// AAML_SOFTMAX_NPU (needs AAML_SOFTMAX_V2): evaluate the op on the NPU
+// (Platform/hw/srcs/npu_softmax.v) with the same tables when the shape fits;
+// otherwise AamlSoftmaxInt8V2 below.  Ops of fewer than
+// AAML_SOFTMAX_NPU_MIN_SIZE elements stay on the CPU (one NPU job costs about
+// 5k cycles besides the rows).
+#ifndef AAML_SOFTMAX_NPU
+#define AAML_SOFTMAX_NPU 1
+#endif
+#ifndef AAML_SOFTMAX_NPU_MIN_SIZE
+#define AAML_SOFTMAX_NPU_MIN_SIZE 128
+#endif
+#define AAML_SOFTMAX_USE_NPU (AAML_SOFTMAX_NPU && AAML_SOFTMAX_V2)
 
 namespace tflite {
 namespace {
@@ -121,6 +137,9 @@ struct AamlSoftmaxData {
   int32_t exp_acc[256];   // Rescale<kAccumulationIntegerBits>(...).raw()
   int32_t exp0_rev[256];  // exp0[255 - t]
   int32_t acc_rev[256];   // exp_acc[255 - t]
+#if AAML_SOFTMAX_USE_NPU
+  NpuDesc* npu_desc;      // NPU softmax job, or nullptr: CPU path
+#endif
 };
 
 void* AamlSoftmaxInit(TfLiteContext* context, const char* buffer, size_t length) {
@@ -129,6 +148,37 @@ void* AamlSoftmaxInit(TfLiteContext* context, const char* buffer, size_t length)
   if (d != nullptr) d->fast = d->fused_lut = false;
   return d;
 }
+
+#if AAML_SOFTMAX_USE_NPU
+// The op's tables become an NPU softmax descriptor (npu_driver.h).
+TfLiteStatus PrepareNpuSoftmax(TfLiteContext* context, TfLiteNode* node, AamlSoftmaxData* d) {
+  d->npu_desc = nullptr;
+  if (!npu_enabled()) return kTfLiteOk;
+  MicroContext* mc = GetMicroContext(context);
+  TfLiteTensor* x = mc->AllocateTempInputTensor(node, 0);
+  TF_LITE_ENSURE(context, x != nullptr);
+  const int n = x->dims->data[x->dims->size - 1];
+  const int size = static_cast<int>(NumElements(x));
+  mc->DeallocateTempTfLiteTensor(x);
+  if (n < 1 || n > 256 || size < AAML_SOFTMAX_NPU_MIN_SIZE) return kTfLiteOk;
+
+  auto* tables = static_cast<uint8_t*>(
+      context->AllocatePersistentBuffer(context, NPU_SM_TABLE_BYTES));
+  auto* desc = static_cast<NpuDesc*>(
+      context->AllocatePersistentBuffer(context, sizeof(NpuDesc)));
+  TF_LITE_ENSURE(context, tables != nullptr && desc != nullptr);
+  memcpy(tables, d->exp0, 1024);
+  memcpy(tables + 1024, d->exp_acc, 1024);
+  for (int i = 0; i < 256; ++i)
+    tables[2048 + i] = static_cast<uint8_t>(d->fused_lut ? d->lut[i] : i - 128);
+  NpuSoftmaxParams p = {};
+  p.rows = size / n;
+  p.n = p.x_stride = p.y_stride = n;
+  p.tables = tables;
+  if (npu_sm_desc_build(desc, &p) == 0) d->npu_desc = desc;
+  return kTfLiteOk;
+}
+#endif
 
 TfLiteStatus AamlSoftmaxPrepare(TfLiteContext* context, TfLiteNode* node) {
   auto* d = static_cast<AamlSoftmaxData*>(node->user_data);
@@ -188,6 +238,9 @@ TfLiteStatus AamlSoftmaxPrepare(TfLiteContext* context, TfLiteNode* node) {
     d->exp0_rev[t] = d->exp0[255 - t];
     d->acc_rev[t] = d->exp_acc[255 - t];
   }
+#if AAML_SOFTMAX_USE_NPU
+  TF_LITE_ENSURE_OK(context, PrepareNpuSoftmax(context, node, d));
+#endif
   return kTfLiteOk;
 }
 
@@ -315,7 +368,14 @@ TfLiteStatus AamlSoftmaxEval(TfLiteContext* context, TfLiteNode* node) {
     TF_LITE_ENSURE(context, !d->fused_lut ||
                                 tflite::micro::GetTensorShape(in).Dims(
                                     tflite::micro::GetTensorShape(in).DimensionsCount() - 1) <= 1024);
-    AamlSoftmaxInt8V2(*d, in, outt);
+#if AAML_SOFTMAX_USE_NPU
+    if (d->npu_desc != nullptr) {
+      TF_LITE_ENSURE(context, npu_run(d->npu_desc, tflite::micro::GetTensorData<int8_t>(in),
+                                      nullptr,
+                                      tflite::micro::GetTensorData<int8_t>(outt)) == 0);
+    } else
+#endif
+      AamlSoftmaxInt8V2(*d, in, outt);
 #if !defined(__riscv)
     {  // host: compare with the previous (reference-structured) version
       const int n = tflite::micro::GetTensorShape(in).FlatSize();

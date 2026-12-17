@@ -204,6 +204,72 @@ def npu_gemm(desc_addr):
     return 0
 
 
+def npu_layernorm(desc_addr):
+    """LAYERNORM job (flags bit 2): table lookups only, see DESIGN.md."""
+    v = struct.unpack('<24I', bytes(mu.mem_read(desc_addr, 96)))
+    X, O, Y, S, M, N, NB = v[2:9]
+    xrs, ors, yrs = v[10:13]
+    if v[0] != 1 or v[1] & ~12 or v[9] or any(v[20:24]) or not (
+            1 <= M <= 125 and 1 <= N <= 512 and 1 <= NB <= 256):
+        return 1
+
+    def table(addr, rows, cols=256):
+        buf = np.frombuffer(bytes(mu.mem_read(addr, rows * cols)), dtype=np.int8)
+        return buf.reshape(rows, cols).astype(np.int64)
+
+    small = bytes(mu.mem_read(S, 2560 + N))
+    thr1, thr2 = (np.frombuffer(small, '<i4', 256, at) for at in (0, 1024))
+    rsqtab = np.frombuffer(small, np.int8, 256, 2048).astype(np.int64)
+    rsqok = np.frombuffer(small, np.uint8, 256, 2304)
+    idx = np.frombuffer(small, np.uint8, N, 2560).astype(np.int64)
+    last_le = lambda thr, sums: np.maximum(np.searchsorted(thr, sums, 'right') - 1, 0)
+
+    x = read_rows(X, M, xrs, N)
+    if v[1] & 8:  # residual ADD; stride 0 = one `other` row for all rows
+        other = read_rows(O, M if ors else 1, ors, N)
+        x = table(v[13], 256)[x + 128, other + 128]
+    mean = last_le(thr1, x.sum(1))[:, None]
+    var = last_le(thr2, table(v[17], 256)[mean, x + 128].sum(1))
+    if not rsqok[var].all():
+        return 5
+    t127 = table(v[18], 256, N)[rsqtab[var] + 128]
+    t129 = table(v[19], 256)[mean, t127 + 128]
+    t130 = table(v[14], NB)[idx, t129 + 128]
+    t128 = table(v[15], 256)[t127 + 128, x + 128]
+    y = table(v[16], 256)[t128 + 128, t130 + 128].astype(np.int8)
+    for m in range(M):
+        mu.mem_write(Y + m * yrs, y[m].tobytes())
+    return 0
+
+
+def npu_softmax(desc_addr):
+    """SOFTMAX job (flags bit 4), see DESIGN.md."""
+    v = struct.unpack('<24I', bytes(mu.mem_read(desc_addr, 96)))
+    X, Y, T, M, N, xrs, yrs = v[2], v[4], v[5], v[6], v[7], v[10], v[12]
+    if v[0] != 1 or v[1] != 16 or v[3] or v[8] or v[9] or v[11] or any(v[13:24]) or not (
+            1 <= M <= 65535 and 1 <= N <= 256):
+        return 1
+    tables = bytes(mu.mem_read(T, 2304))
+    exp0, exp_acc = (np.frombuffer(tables, '<i4', 256, at).astype(np.int64) for at in (0, 1024))
+    lut = np.frombuffer(tables, np.int8, 256, 2048).astype(np.int64)
+    satshl = lambda x, e: np.clip(x << e, -(1 << 31), (1 << 31) - 1)
+    y = lut[read_rows(X, M, xrs, N) + 128]
+    k = y.max(1, keepdims=True) - y
+    total = exp_acc[k].sum(1)
+    lz = np.array([32 - int(t).bit_length() for t in total])
+    d = (total << lz) >> 1                 # normalised to [0.5, 1) in Q0.31
+    q = 1515870810 + srdhm(d, -1010580540)
+    for _ in range(3):
+        q = q + satshl(srdhm(q, (1 << 29) - srdhm(d, q)), 2)
+    h = srdhm(exp0[k], satshl(q, 1)[:, None])
+    e = (35 - lz)[:, None]
+    rem, half = h & ((1 << e) - 1), ((1 << e) - 1) >> 1
+    out = np.clip((h >> e) + (rem > half) - 128, -128, 127).astype(np.int8)
+    for m in range(M):
+        mu.mem_write(Y + m * yrs, out[m].tobytes())
+    return 0
+
+
 def on_intr(uc, intno, _):
     global npu_state, npu_err, npu_jobs
     # Unicorn sometimes reports the PC after the trapping instruction.
@@ -228,7 +294,9 @@ def on_intr(uc, intno, _):
                 if os.environ.get('NPU_LOG') and npu_jobs < int(os.environ['NPU_LOG']):
                     w = struct.unpack('<24I', bytes(uc.mem_read(reg(rs1), 96)))
                     print('[npu] pc=0x%08x desc=0x%08x %s' % (pc, reg(rs1), ' '.join('%x' % x for x in w[:13])))
-                npu_err = npu_gemm(reg(rs1))
+                flags = struct.unpack('<I', bytes(uc.mem_read(reg(rs1) + 4, 4)))[0]
+                run = npu_softmax if flags & 16 else npu_layernorm if flags & 4 else npu_gemm
+                npu_err = run(reg(rs1))
                 npu_state = 3 if npu_err else 2
                 npu_jobs += 1
                 val = 0

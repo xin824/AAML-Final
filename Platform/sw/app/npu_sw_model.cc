@@ -91,6 +91,125 @@ uint32_t npu_sw_gemm(const uint32_t* v) {
   return 0;
 }
 
+namespace {
+// Thresholds as the engine stores them: saturated to 18 bits.
+int32_t sat18(int32_t v) { return v < -131072 ? -131072 : v > 131071 ? 131071 : v; }
+
+// Largest i with thr[i] <= sum (binary search, as in aaml_layernorm.cc).
+int threshold_index(const int32_t* thr, int32_t sum) {
+  int i = 0;
+  for (int step = 128; step > 0; step >>= 1)
+    if (sat18(thr[i + step]) <= sum) i += step;
+  return i;
+}
+}  // namespace
+
+uint32_t npu_sw_layernorm(const uint32_t* v) {
+  const bool fused = v[NPU_D_FLAGS] & NPU_FLAG_LN_ADD;
+  const int32_t rows = (int32_t)v[NPU_D_M], n = (int32_t)v[NPU_D_N];
+  const int32_t nb = (int32_t)v[NPU_LN_D_SUB_ROWS];
+  const int64_t xs = (int32_t)v[NPU_D_X_ROW_STRIDE];
+  const int64_t os = (int32_t)v[NPU_LN_D_OTHER_STRIDE];
+  const int64_t ys = (int32_t)v[NPU_D_Y_ROW_STRIDE];
+  if (v[NPU_D_VERSION] != NPU_DESC_VERSION ||
+      (v[NPU_D_FLAGS] & ~(NPU_FLAG_LAYERNORM | NPU_FLAG_LN_ADD)) || rows < 1 ||
+      rows > 125 || n < 1 || n > 512 || nb < 1 || nb > 256 || v[NPU_D_BATCH] != 0 ||
+      xs < n || ys < n || (os != 0 && os < n))
+    return NPU_ERR_BAD_DESC;
+  for (int i = 20; i < NPU_DESC_WORDS; ++i)
+    if (v[i]) return NPU_ERR_BAD_DESC;
+  uint32_t tab[8] = {v[NPU_LN_D_ADDX_ADDR], v[NPU_LN_D_SUB_ADDR], v[NPU_LN_D_MUL_ADDR],
+                     v[NPU_LN_D_ADD_ADDR], v[NPU_LN_D_SQ_ADDR], v[NPU_LN_D_T127_ADDR],
+                     v[NPU_LN_D_T129_ADDR], v[NPU_LN_D_SMALL_ADDR]};
+  for (int i = fused ? 0 : 1; i < 8; ++i)
+    if (!tab[i] || (tab[i] & 3u)) return NPU_ERR_BAD_DESC;
+  const uint32_t X = v[NPU_D_X_ADDR], O = v[NPU_LN_D_OTHER_ADDR], Y = v[NPU_D_Y_ADDR];
+  if (!X || !Y || (fused && !O)) return NPU_ERR_BAD_DESC;
+  const int8_t *addx = at(tab[0], 0), *subtab = at(tab[1], 0), *mul = at(tab[2], 0),
+               *addtab = at(tab[3], 0), *sqall = at(tab[4], 0), *t127 = at(tab[5], 0),
+               *t129 = at(tab[6], 0), *small = at(tab[7], 0);
+  const int32_t* thr1 = reinterpret_cast<const int32_t*>((uintptr_t)tab[7]);
+  const int32_t* thr2 = thr1 + 256;
+  const int8_t* rsqtab = small + 2048;
+  const uint8_t* rsqok = reinterpret_cast<const uint8_t*>(small) + 2304;
+  const uint8_t* idx = reinterpret_cast<const uint8_t*>(small) + 2560;
+  static int8_t x[512];
+  for (int32_t r = 0; r < rows; ++r) {
+    const int8_t* xr = at(X, r * xs);
+    const int8_t* orow = fused ? at(O, r * os) : nullptr;
+    int8_t* yr = const_cast<int8_t*>(at(Y, r * ys));
+    int32_t sum = 0, sum2 = 0;
+    for (int32_t c = 0; c < n; ++c) {
+      x[c] = fused ? addx[(xr[c] + 128) * 256 + orow[c] + 128] : xr[c];
+      sum += x[c];
+    }
+    const int mean = threshold_index(thr1, sum);
+    for (int32_t c = 0; c < n; ++c) sum2 += sqall[mean * 256 + x[c] + 128];
+    const int var = threshold_index(thr2, sum2);
+    if (!rsqok[var]) return NPU_ERR_LAYERNORM;
+    const int8_t* t7 = t127 + (rsqtab[var] + 128) * n;
+    const int8_t* t9 = t129 + mean * 256;
+    for (int32_t c = 0; c < n; ++c) {
+      const int t130 = subtab[idx[c] * 256 + t9[t7[c] + 128] + 128];
+      const int t128 = mul[(t7[c] + 128) * 256 + x[c] + 128];
+      yr[c] = addtab[(t128 + 128) * 256 + t130 + 128];
+    }
+  }
+  return 0;
+}
+
+namespace {
+// gemmlowp::SaturatingRoundingMultiplyByPOT<exponent>, exponent 1 or 2.
+int32_t satshl(int32_t v, int exponent) {
+  const int32_t threshold = (1 << (31 - exponent)) - 1;
+  return v > threshold ? INT32_MAX : v < -threshold ? INT32_MIN
+                                                    : (int32_t)((uint32_t)v << exponent);
+}
+}  // namespace
+
+uint32_t npu_sw_softmax(const uint32_t* v) {
+  const uint32_t rows = v[NPU_D_M], n = v[NPU_D_N];
+  const int64_t xs = (int32_t)v[NPU_D_X_ROW_STRIDE], ys = (int32_t)v[NPU_D_Y_ROW_STRIDE];
+  const uint32_t X = v[NPU_D_X_ADDR], Y = v[NPU_D_Y_ADDR], T = v[NPU_SM_D_TABLE_ADDR];
+  if (v[NPU_D_VERSION] != NPU_DESC_VERSION || v[NPU_D_FLAGS] != NPU_FLAG_SOFTMAX ||
+      rows < 1 || rows > 65535 || n < 1 || n > 256 || xs < (int64_t)n ||
+      ys < (int64_t)n || !X || !Y || !T || (T & 3u))
+    return NPU_ERR_BAD_DESC;
+  static const int kUnused[] = {3, 8, 9, 11, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23};
+  for (int i : kUnused)
+    if (v[i]) return NPU_ERR_BAD_DESC;
+  const int32_t* exp0 = reinterpret_cast<const int32_t*>((uintptr_t)T);
+  const int32_t* exp_acc = exp0 + 256;
+  const int8_t* lut = at(T, 2048);
+  for (uint32_t r = 0; r < rows; ++r) {
+    const int8_t* x = at(X, r * xs);
+    int8_t* out = const_cast<int8_t*>(at(Y, r * ys));
+    int max = -128;
+    for (uint32_t c = 0; c < n; ++c)
+      if (lut[x[c] + 128] > max) max = lut[x[c] + 128];
+    uint32_t sum = 0;
+    for (uint32_t c = 0; c < n; ++c) sum += (uint32_t)exp_acc[max - lut[x[c] + 128]];
+    // 1/sum: Newton-Raphson on d = sum normalised to [0.5, 1) (GetReciprocal).
+    int lz = 0;
+    while (lz < 31 && !(sum & 0x80000000u)) {
+      sum <<= 1;
+      ++lz;
+    }
+    const int32_t d = (int32_t)(sum >> 1);
+    uint32_t q = 1515870810u + (uint32_t)srdhm(d, -1010580540);  // 48/17 - 32/17 d
+    for (int i = 0; i < 3; ++i) {
+      const int32_t u = (int32_t)((1u << 29) - (uint32_t)srdhm(d, (int32_t)q));
+      q += (uint32_t)satshl(srdhm((int32_t)q, u), 2);
+    }
+    const int32_t scale = satshl((int32_t)q, 1);
+    for (uint32_t c = 0; c < n; ++c) {
+      const int32_t y = rdbpot(srdhm(exp0[max - lut[x[c] + 128]], scale), (35 - lz) & 31) - 128;
+      out[c] = (int8_t)(y > 127 ? 127 : y < -128 ? -128 : y);
+    }
+  }
+  return 0;
+}
+
 uint32_t npu_sw_model_op(uint32_t funct7, uintptr_t rs1, uintptr_t rs2) {
   if (funct7 == NPU_FUNCT7_START) {
     if (g_state == NPU_STATE_BUSY) return NPU_START_REJECT_BUSY;
@@ -99,7 +218,10 @@ uint32_t npu_sw_model_op(uint32_t funct7, uintptr_t rs1, uintptr_t rs2) {
     if (rs1 >> 32) return NPU_START_BAD_ARG;
 #endif
     // The model finishes the job inside START; STATUS then reports DONE.
-    g_error = npu_sw_gemm(reinterpret_cast<const uint32_t*>(rs1));
+    const uint32_t* v = reinterpret_cast<const uint32_t*>(rs1);
+    g_error = (v[NPU_D_FLAGS] & NPU_FLAG_SOFTMAX)     ? npu_sw_softmax(v)
+              : (v[NPU_D_FLAGS] & NPU_FLAG_LAYERNORM) ? npu_sw_layernorm(v)
+                                                      : npu_sw_gemm(v);
     g_state = g_error ? NPU_STATE_ERROR : NPU_STATE_DONE;
     return NPU_START_ACCEPTED;
   }

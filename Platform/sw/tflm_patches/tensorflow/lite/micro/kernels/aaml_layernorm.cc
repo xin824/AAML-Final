@@ -24,6 +24,7 @@
 //     (t128 and the ADD output) use aaml::Apply, which the host build checks
 //     against MultiplyByQuantizedMultiplier on every call.
 #include <math.h>
+#include <string.h>
 
 #include <algorithm>
 #include <limits>
@@ -39,6 +40,7 @@
 #include "tensorflow/lite/micro/kernels/kernel_util.h"
 #include "tensorflow/lite/micro/micro_log.h"
 #include "tensorflow/lite/micro/micro_utils.h"
+#include "npu_driver.h"
 
 // AAML_LN_LUT selects how much is tabulated in Prepare (Prepare is not timed):
 //   0: per-row tables rebuilt in Eval when the row mean / rsqrt changes;
@@ -78,6 +80,17 @@
 #ifndef AAML_LN_ARITH
 #define AAML_LN_ARITH 0
 #endif
+// AAML_LN_NPU (needs AAML_LN_LUT >= 3): evaluate the op on the NPU
+// (Platform/hw/srcs/npu_ln.v) with the same tables when the shape fits;
+// otherwise LnEvalLut below.  Jobs of fewer than AAML_LN_NPU_MIN_ROWS rows
+// stay on the CPU (loading the tables costs about 75k cycles per job).
+#ifndef AAML_LN_NPU
+#define AAML_LN_NPU 1
+#endif
+#ifndef AAML_LN_NPU_MIN_ROWS
+#define AAML_LN_NPU_MIN_ROWS 3
+#endif
+#define AAML_LN_USE_NPU (AAML_LN_NPU && AAML_LN_LUT >= 3)
 
 namespace tflite {
 namespace {
@@ -155,6 +168,9 @@ struct LnData {
   bool other_row;        // kAddOther is one row broadcast to every row
   int8_t* addx;          // [kX value + 128][other + 128] = x
   int8_t* xrow;          // [n] current x row
+#if AAML_LN_USE_NPU
+  NpuDesc* npu_desc;     // NPU LayerNorm job, or nullptr: CPU path
+#endif
   int32_t ax_scf[256];   // fused ADD: rescaled full operand, index v + 128
   int32_t ax_sco[256];   // fused ADD: rescaled other operand
   Rq rq_x;               // fused ADD output requant
@@ -335,6 +351,55 @@ void* LnInit(TfLiteContext* context, const char*, size_t) {
   return context->AllocatePersistentBuffer(context, sizeof(LnData));
 }
 
+#if AAML_LN_USE_NPU
+// The op's tables become an NPU LAYERNORM descriptor (npu_driver.h); only the
+// small per-column / per-threshold tables are collected into one block.
+TfLiteStatus PrepareNpuLn(TfLiteContext* context, TfLiteNode* node, LnData* d) {
+  d->npu_desc = nullptr;
+  if (!npu_enabled()) return kTfLiteOk;
+  MicroContext* mc = GetMicroContext(context);
+  TfLiteTensor* x = mc->AllocateTempInputTensor(node, kX);
+  TF_LITE_ENSURE(context, x != nullptr);
+  const int n = d->n;
+  const int rows = static_cast<int>(NumElements(x) / n);
+  mc->DeallocateTempTfLiteTensor(x);
+  if (rows < AAML_LN_NPU_MIN_ROWS || n > 512) return kTfLiteOk;
+
+  auto* small = static_cast<uint8_t*>(
+      context->AllocatePersistentBuffer(context, NPU_LN_SMALL_BYTES(n)));
+  auto* desc = static_cast<NpuDesc*>(
+      context->AllocatePersistentBuffer(context, sizeof(NpuDesc)));
+  TF_LITE_ENSURE(context, small != nullptr && desc != nullptr);
+  memcpy(small, d->thr1, 1024);
+  memcpy(small + 1024, d->thr2, 1024);
+  memcpy(small + 2048, d->rsqtab, 256);
+  memcpy(small + 2304, d->rsqok, 256);
+  int sub_rows = 0;
+  for (int c = 0; c < n; ++c) {
+    const int row = (d->sub_row[c] - 128) / 256;
+    small[2560 + c] = static_cast<uint8_t>(row);
+    sub_rows = std::max(sub_rows, row + 1);
+  }
+  NpuLnParams p = {};
+  p.rows = rows;
+  p.n = n;
+  p.sub_rows = sub_rows;
+  p.x_stride = p.y_stride = n;
+  p.other_stride = d->other_row ? 0 : n;
+  p.fused_add = d->fused_add ? 1 : 0;
+  p.addx = d->fused_add ? d->addx : nullptr;
+  p.subtab = d->subtab;
+  p.mul128 = d->mul128;
+  p.addtab = d->addtab;
+  p.sqall = d->sqall;
+  p.t127all = d->t127all;
+  p.t129all = d->t129all;
+  p.small = small;
+  if (npu_ln_desc_build(desc, &p) == 0) d->npu_desc = desc;
+  return kTfLiteOk;
+}
+#endif
+
 TfLiteStatus LnPrepare(TfLiteContext* context, TfLiteNode* node) {
   const bool fused = NumInputs(node) == kNumInputsFused;
   TF_LITE_ENSURE(context, fused || NumInputs(node) == kNumInputs);
@@ -513,6 +578,9 @@ TfLiteStatus LnPrepare(TfLiteContext* context, TfLiteNode* node) {
 #endif
   d->last_mean = d->last_r = d->last_key = 0x7fffffff;
   d->mismatch = false;
+#if AAML_LN_USE_NPU
+  TF_LITE_ENSURE_OK(context, PrepareNpuLn(context, node, d));
+#endif
   return kTfLiteOk;
 }
 
@@ -621,6 +689,14 @@ TfLiteStatus LnEvalLut(TfLiteContext* context, TfLiteNode* node) {
   const int rows = ElementCount(*xt->dims) / n;
   const int8_t* xin = micro::GetTensorData<int8_t>(xt);
   int8_t* y = micro::GetTensorData<int8_t>(yt);
+#if AAML_LN_USE_NPU
+  if (d->npu_desc != nullptr) {
+    const int8_t* other =
+        d->fused_add ? micro::GetTensorData<int8_t>(micro::GetEvalInput(context, node, kAddOther))
+                     : xin;
+    return npu_run(d->npu_desc, xin, other, y) == 0 ? kTfLiteOk : kTfLiteError;
+  }
+#endif
   const int8_t* subtab = d->subtab;
   const int32_t* sub_row = d->sub_row;
 #if AAML_LN_LUT >= 2
