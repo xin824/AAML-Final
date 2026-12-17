@@ -5,6 +5,11 @@
 // tile_group selects 16 of the 64 slab columns; a valid tile has 1..8 rows,
 // 1..16 columns and 1..2048 K elements. Results use microtile-local
 // coordinates, row-major, and retain their values until accepted.
+// tile_ready returns as soon as a tile's sums are copied out of the PE array
+// (after FEED and FLUSH), so the next tile can start while this tile's
+// results still stream; tile_done marks this tile's last accepted result.
+// While a tile computes (tile_ready low) its X/W/Q slots are locked; its Q
+// slot stays locked until its last result has entered the output pipeline.
 module npu_gemm (
     input  wire clk, rst_n,
 
@@ -52,7 +57,7 @@ module npu_gemm (
     localparam integer DRAIN_WIDTH = $clog2(DRAIN + 1);
     localparam integer STAGES = 7;
 
-    localparam [1:0] IDLE = 2'd0, FEED = 2'd1, FLUSH = 2'd2, OUTPUT = 2'd3;
+    localparam [1:0] IDLE = 2'd0, FEED = 2'd1, FLUSH = 2'd2, COPY = 2'd3;
     reg [1:0] state;
 
     reg active_x_slot, active_w_slot, shared_qparams;
@@ -70,10 +75,26 @@ module npu_gemm (
     wire [7:0] x_read [0:ROWS-1];
     wire [7:0] w_read [0:COLS-1];
 
+    // Output engine.  When a tile's FLUSH is over, its sums are copied to
+    // hold[][] (state COPY, once the previous tile's results have all been
+    // issued) and the PE array returns to IDLE for the next tile while the
+    // results stream out of hold through the requantization pipeline.
+    // o_* are the copied tile's parameters.
+    reg signed [31:0] hold [0:ROWS-1][0:COLS-1];
+    reg o_active;                    // hold has results not yet issued
+    reg o_w_slot, o_shared;
+    reg [1:0] o_group;
+    reg [3:0] o_m;
+    reg [4:0] o_n;
+    reg [2:0] o_row;
+    reg [3:0] o_col;
+    reg signed [31:0] o_zero_point, o_min, o_max;
+
     assign tile_ready = state == IDLE;
     assign x_ready = tile_ready || x_slot != active_x_slot;
     assign w_ready = tile_ready || w_slot != active_w_slot;
-    assign q_ready = tile_ready || q_slot != active_w_slot;
+    // The output engine still reads the copied tile's Qparams (o_w_slot).
+    assign q_ready = (tile_ready || q_slot != active_w_slot) && !(o_active && q_slot == o_w_slot);
 
     // Bank by PE row/column, put both slots in each dual-port RAM.
     // Read and write addresses use separate ports; active slots are immutable.
@@ -181,9 +202,6 @@ module npu_gemm (
 
     reg [95:0] q_mem [0:127];
     reg signed [31:0] bias_read, mult_read, shift_read;
-    reg [2:0] next_row;
-    reg [3:0] next_col;
-    reg issued_last;
     reg [STAGES-1:0] y_valid, y_last;
     reg [2:0] y_row [0:STAGES-1];
     reg [3:0] y_col [0:STAGES-1];
@@ -191,15 +209,15 @@ module npu_gemm (
     reg signed [31:0] biased [1:STAGES-1];
 
     wire advance = !result_valid || result_ready;
-    wire select_result = state == OUTPUT && !issued_last;
-    wire last_result = {1'b0, next_row} + 4'd1 == active_m &&
-                       {1'b0, next_col} + 5'd1 == active_n;
-    wire [5:0] q_index = shared_qparams ? 6'b0 : {active_group, next_col};
+    wire select_result = o_active;
+    wire last_result = {1'b0, o_row} + 4'd1 == o_m &&
+                       {1'b0, o_col} + 5'd1 == o_n;
+    wire [5:0] q_index = o_shared ? 6'b0 : {o_group, o_col};
 
     always @(posedge clk) begin
         if (q_valid && q_ready) q_mem[{q_slot, q_col}] <= {q_bias, q_mult, q_shift};
         if (advance && select_result)
-            {bias_read, mult_read, shift_read} <= q_mem[{active_w_slot, q_index}];
+            {bias_read, mult_read, shift_read} <= q_mem[{o_w_slot, q_index}];
     end
 
     reg signed [31:0] mult_bias, mult_shift, mult_left, mult_ready;
@@ -215,10 +233,10 @@ module npu_gemm (
 
     // All epilogue stages stall together so data, coordinates and final
     // completion stay aligned through arbitrary downstream backpressure.
-    integer stage;
+    integer stage, rr, cc;
     always @(posedge clk) begin
         if (advance) begin
-            raw[0] <= sums[next_row][next_col];
+            raw[0] <= hold[o_row][o_col];
             biased[1] <= raw[0] + bias_read;
             mult_bias <= mult_read;
             mult_shift <= shift_read;
@@ -232,10 +250,10 @@ module npu_gemm (
             high <= product_q == 64'sh4000000000000000 ? 32'sh7fffffff : $signed(nudged[62:31]);
             right_high <= right_mul;
             shifted <= rounded;
-            with_offset <= shifted + zero_point;
+            with_offset <= shifted + o_zero_point;
             // Final clamp is combinational on the held output stage.
-            y_row[0] <= next_row;
-            y_col[0] <= next_col;
+            y_row[0] <= o_row;
+            y_col[0] <= o_col;
             for (stage = 1; stage < STAGES; stage = stage + 1) begin
                 raw[stage] <= raw[stage-1];
                 y_row[stage] <= y_row[stage-1];
@@ -251,8 +269,8 @@ module npu_gemm (
     assign result_col = y_col[STAGES-1];
     assign result_acc = raw[STAGES-1];
     assign result_biased = biased[STAGES-1];
-    assign result_data = with_offset < clamp_min ? clamp_min[7:0] :
-                         with_offset > clamp_max ? clamp_max[7:0] : with_offset[7:0];
+    assign result_data = with_offset < o_min ? o_min[7:0] :
+                         with_offset > o_max ? o_max[7:0] : with_offset[7:0];
 
     always @(posedge clk) begin
         if (!rst_n) begin
@@ -261,12 +279,21 @@ module npu_gemm (
             y_valid <= 0;
             y_last <= 0;
             tile_done <= 0;
+            o_active <= 0;
         end else begin
             bram_valid <= issue;
             tile_done <= 0;
             if (advance) begin
                 y_valid <= {y_valid[STAGES-2:0], select_result};
                 y_last <= {y_last[STAGES-2:0], select_result && last_result};
+            end
+            if (result_valid && result_ready && y_last[STAGES-1]) tile_done <= 1;
+            if (advance && select_result) begin
+                if (last_result) o_active <= 0;
+                else if ({1'b0, o_col} + 5'd1 == o_n) begin
+                    o_col <= 0;
+                    o_row <= o_row + 1'b1;
+                end else o_col <= o_col + 1'b1;
             end
             case (state)
                 IDLE: if (accept_tile) begin
@@ -291,26 +318,25 @@ module npu_gemm (
                 end else begin
                     issue_k <= issue_k + 12'd1;
                 end
-                FLUSH: if (drain_left == 1) begin
-                    next_row <= 0;
-                    next_col <= 0;
-                    issued_last <= 0;
-                    state <= OUTPUT;
-                end else begin
-                    drain_left <= drain_left - 1'b1;
-                end
-                OUTPUT: begin
-                    if (advance && select_result) begin
-                        if (last_result) issued_last <= 1;
-                        else if ({1'b0, next_col} + 5'd1 == active_n) begin
-                            next_col <= 0;
-                            next_row <= next_row + 1'b1;
-                        end else next_col <= next_col + 1'b1;
-                    end
-                    if (result_valid && result_ready && y_last[STAGES-1]) begin
-                        tile_done <= 1;
-                        state <= IDLE;
-                    end
+                FLUSH: if (drain_left == 1) state <= COPY;
+                    else drain_left <= drain_left - 1'b1;
+                // Sums are final (no updates outside FEED/FLUSH).
+                COPY: if (!o_active) begin
+                    for (rr = 0; rr < ROWS; rr = rr + 1)
+                        for (cc = 0; cc < COLS; cc = cc + 1)
+                            hold[rr][cc] <= sums[rr][cc];
+                    o_active <= 1;
+                    o_row <= 0;
+                    o_col <= 0;
+                    o_w_slot <= active_w_slot;
+                    o_shared <= shared_qparams;
+                    o_group <= active_group;
+                    o_m <= active_m;
+                    o_n <= active_n;
+                    o_zero_point <= zero_point;
+                    o_min <= clamp_min;
+                    o_max <= clamp_max;
+                    state <= IDLE;
                 end
                 default: state <= IDLE;
             endcase

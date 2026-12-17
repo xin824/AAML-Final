@@ -180,23 +180,33 @@ module npu_dispatch (
     );
 
     // ------------------------------------------------------------ generator
-    localparam [1:0] G_W = 2'd0, G_Q = 2'd1, G_X = 2'd2, G_DONE = 2'd3;
-    reg [1:0] g_phase;
-    reg [31:0] g_batch;
-    reg [11:0] g_slab, g_stripe, g_row;
-    reg [31:0] g_wb, g_xb, g_wslab_ptr, g_xstripe_ptr, g_row_ptr, g_q_ptr;
-    reg [31:0] g_wseq, g_xseq;     // Index of the W slab / X stripe being issued.
+    // Two walkers share the read port.  The W walker loads, per batch and W
+    // slab, the slab's W rows and then its Qparams; the X walker loads, per
+    // batch, slab and M stripe, the stripe's X rows (in compute order).  Each
+    // runs up to two slot loads ahead of the compute (ping-pong slots).  W goes
+    // first only while the compute has no W slab issued for its next tile;
+    // otherwise X goes first and W rows fill the time the X slots are full, so
+    // the next slab loads during the current slab's compute.
+    localparam [1:0] WP_W = 2'd0, WP_Q = 2'd1, WP_DONE = 2'd3;
+    reg [1:0] w_phase;
+    reg x_run;
+    reg [31:0] w_batch, x_batch;
+    reg [11:0] w_slab, w_row, x_slab, x_stripe, x_row;
+    reg [31:0] w_wb, w_slab_ptr, w_row_ptr, w_q_ptr;
+    reg [31:0] x_xb, x_stripe_ptr, x_row_ptr;
+    reg [31:0] g_wseq, g_xseq;     // W slabs / X stripes issued so far.
     reg [31:0] w_loaded, x_loaded; // Fully written into a slot by the sink.
     reg [31:0] w_consumed, x_consumed;
 
-    wire [31:0] g_slab_left = n - {20'b0, g_slab};
-    wire [31:0] g_stripe_left = m - {20'b0, g_stripe};
-    wire [6:0] g_slab_n = g_slab_left > 64 ? 7'd64 : g_slab_left[6:0];
-    wire [3:0] g_tile_m = g_stripe_left > 8 ? 4'd8 : g_stripe_left[3:0];
+    wire [31:0] w_slab_left = n - {20'b0, w_slab};
+    wire [6:0] w_slab_n = w_slab_left > 64 ? 7'd64 : w_slab_left[6:0];
     wire [31:0] slab_step = transposed_w ? 32'd64 : w_stride << 6;
-    wire [11:0] g_w_rows = transposed_w ? k[11:0] : {5'b0, g_slab_n};
-    wire g_w_last = g_row + 12'd1 == g_w_rows;
-    wire g_x_last = g_row + 12'd1 == {8'b0, g_tile_m};
+    wire [11:0] w_slab_rows = transposed_w ? k[11:0] : {5'b0, w_slab_n};
+    wire w_last_row = w_row + 12'd1 == w_slab_rows;
+    wire [31:0] x_slab_left = n - {20'b0, x_slab};
+    wire [31:0] x_stripe_left = m - {20'b0, x_stripe};
+    wire [3:0] x_tile_m = x_stripe_left > 8 ? 4'd8 : x_stripe_left[3:0];
+    wire x_last_row = x_row + 12'd1 == {8'b0, x_tile_m};
     wire w_slot_free = g_wseq - w_consumed < 2;
     wire x_slot_free = g_xseq - x_consumed < 2;
 
@@ -210,20 +220,23 @@ module npu_dispatch (
     reg [2:0] tag_wr, tag_rd;
     reg [3:0] tag_count;
 
-    wire g_ready = g_phase == G_W ? (g_row != 0 || w_slot_free) :
-                   g_phase == G_Q ? 1'b1 :
-                   g_phase == G_X ? (g_row != 0 || x_slot_free) : 1'b0;
-    wire g_valid = run && g_ready && tag_count != 8;
+    wire w_can = w_phase == WP_W ? (w_row != 0 || w_slot_free) : w_phase == WP_Q;
+    wire x_can = x_run && (x_row != 0 || x_slot_free);
+    wire w_urgent = g_wseq == c_wseq;       // nothing issued for the next tile
+    wire pick_w = w_can && (w_urgent || !x_can);
+    wire g_valid = run && (w_can || x_can) && tag_count != 8;
     wire g_fire = g_valid && rd_cmd_ready && state == T_RUN;
 
     reg [1:0] g_tag_type;
     reg g_tag_slot, g_tag_last;
+    reg [11:0] g_tag_row;
     always @* begin
         g_tag_type = TAG_W;
         g_tag_slot = g_wseq[0];
         g_tag_last = 1'b0;
+        g_tag_row = w_row;
         rd_cmd_valid = 1'b0;
-        rd_cmd_addr = g_row_ptr;
+        rd_cmd_addr = w_row_ptr;
         rd_cmd_len = k[15:0];
         rd_cmd_word = 1'b0;
         if (state == T_DESC) begin
@@ -233,22 +246,22 @@ module npu_dispatch (
             rd_cmd_word = 1'b1;
         end else begin
             rd_cmd_valid = g_valid;
-            case (g_phase)
-                G_W: rd_cmd_len = transposed_w ? {9'b0, g_slab_n} : k[15:0];
-                G_Q: begin
-                    g_tag_type = TAG_Q;
-                    g_tag_last = 1'b1;
-                    rd_cmd_addr = per_column_q ? g_q_ptr : desc[5];
-                    rd_cmd_len = per_column_q ? {6'b0, g_slab_n, 3'b0} + {7'b0, g_slab_n, 2'b0}
-                                              : 16'd12;
-                    rd_cmd_word = 1'b1;
-                end
-                default: begin
-                    g_tag_type = TAG_X;
-                    g_tag_slot = g_xseq[0];
-                    g_tag_last = g_x_last;
-                end
-            endcase
+            if (!pick_w) begin
+                g_tag_type = TAG_X;
+                g_tag_slot = g_xseq[0];
+                g_tag_last = x_last_row;
+                g_tag_row = x_row;
+                rd_cmd_addr = x_row_ptr;
+            end else if (w_phase == WP_Q) begin
+                g_tag_type = TAG_Q;
+                g_tag_last = 1'b1;
+                rd_cmd_addr = per_column_q ? w_q_ptr : desc[5];
+                rd_cmd_len = per_column_q ? {6'b0, w_slab_n, 3'b0} + {7'b0, w_slab_n, 2'b0}
+                                          : 16'd12;
+                rd_cmd_word = 1'b1;
+            end else begin
+                rd_cmd_len = transposed_w ? {9'b0, w_slab_n} : k[15:0];
+            end
         end
     end
 
@@ -282,13 +295,27 @@ module npu_dispatch (
     assign rd_multi = sink_on && (s_type == TAG_X || (s_type == TAG_W && !transposed_w));
 
     // ------------------------------------------------------------ compute
-    localparam [1:0] C_WAIT = 2'd0, C_TILE = 2'd1, C_RES = 2'd2, C_DONE = 2'd3;
+    // Tiles are handed to the engine as soon as it is idle; the engine streams
+    // a tile's results while it already computes the next one, so results
+    // belong to the oldest tile in the context FIFO below.
+    localparam [1:0] C_WAIT = 2'd0, C_TILE = 2'd1, C_END = 2'd2, C_DONE = 2'd3;
     reg [1:0] c_state;
     reg [31:0] c_batch;
     reg [11:0] c_slab, c_stripe;
     reg [1:0] c_group;
-    reg [31:0] c_yb, c_ystripe_ptr, c_row_ptr;
+    reg [31:0] c_yb, c_ystripe_ptr;
+    reg [31:0] c_xseq, c_wseq;    // X stripe / W slab the next tile reads
+    reg x_rel_pending;            // last tile of an X stripe is in the engine
     reg [127:0] row_bytes;
+    // One context per tile accepted by the engine whose results are not all
+    // collected: Y address of its next result row, width, and whether it is
+    // the last tile of a W slab (whose slot, with its Qparams, is freed when
+    // the tile's results are done).
+    reg [31:0] ctx_ptr [0:3];
+    reg [4:0]  ctx_n [0:3];
+    reg        ctx_wrel [0:3];
+    reg [1:0] ctx_rd, ctx_wr;
+    reg [2:0] ctx_count;
 
     wire [31:0] c_slab_left = n - {20'b0, c_slab};
     wire [31:0] c_stripe_left = m - {20'b0, c_stripe};
@@ -301,11 +328,15 @@ module npu_dispatch (
     wire [2:0] result_row;
     wire [3:0] result_col;
     wire [7:0] result_data;
-    wire row_end = {1'b0, result_col} + 5'd1 == c_tile_n;
-    wire result_ready = c_state == C_RES && (abort || !(seg_pending && row_end));
+    wire [4:0] r_tile_n = ctx_n[ctx_rd];
+    wire row_end = {1'b0, result_col} + 5'd1 == r_tile_n;
+    wire result_ready = ctx_count != 0 && (abort || !(seg_pending && row_end));
     wire result_fire = result_valid && result_ready;
-    wire tile_valid = c_state == C_TILE && !abort;
-    wire inputs_loaded = x_loaded != x_consumed && w_loaded != w_consumed;
+    wire tile_valid = c_state == C_TILE && !abort && ctx_count != 4;
+    wire tile_fire = tile_valid && tile_ready;
+    wire c_last_group = c_group_left <= 16;
+    wire c_last_stripe = c_stripe_left <= 8;
+    wire inputs_loaded = x_loaded != c_xseq && w_loaded != c_wseq;
 
     npu_gemm engine (
         .clk(clk), .rst_n(rst_n),
@@ -319,7 +350,7 @@ module npu_dispatch (
         .q_valid(sink_on && s_type == TAG_Q && rd_out_valid && q_word == 2 && q_good),
         .q_slot(s_slot), .q_col(q_col), .q_bias(q_bias), .q_mult(q_mult),
         .q_shift(rd_word), .q_ready(q_ready),
-        .tile_valid(tile_valid), .tile_x_slot(x_consumed[0]), .tile_w_slot(w_consumed[0]),
+        .tile_valid(tile_valid), .tile_x_slot(c_xseq[0]), .tile_w_slot(c_wseq[0]),
         .tile_group(c_group), .tile_m(c_tile_m), .tile_n(c_tile_n), .tile_k(k[11:0]),
         .tile_shared_qparams(!per_column_q),
         .tile_x_offset(desc[16][8:0]), .tile_w_offset(desc[17][8:0]),
@@ -356,7 +387,9 @@ module npu_dispatch (
             tag_wr <= 0;
             tag_rd <= 0;
             c_state <= C_DONE;
-            g_phase <= G_DONE;
+            ctx_count <= 0;
+            w_phase <= WP_DONE;
+            x_run <= 0;
         end else begin
             // ---------------- CPU instructions: reply next cycle.
             cmd_done <= cmd_valid;
@@ -373,7 +406,7 @@ module npu_dispatch (
             if (g_fire) begin
                 tag_type[tag_wr] <= g_tag_type;
                 tag_slot[tag_wr] <= g_tag_slot;
-                tag_row[tag_wr] <= g_row;
+                tag_row[tag_wr] <= g_tag_row;
                 tag_last[tag_wr] <= g_tag_last;
                 tag_wr <= tag_wr + 1'b1;
             end
@@ -381,48 +414,57 @@ module npu_dispatch (
             tag_count <= tag_count + {3'b0, g_fire} - {3'b0, s_fire && rd_out_last};
 
             // ---------------- generator
-            if (g_fire) case (g_phase)
-                G_W: if (g_w_last) begin
-                    g_row <= 0;
-                    g_phase <= G_Q;
+            if (g_fire && !pick_w) begin
+                if (!x_last_row) begin
+                    x_row <= x_row + 12'd1;
+                    x_row_ptr <= x_row_ptr + x_stride;
                 end else begin
-                    g_row <= g_row + 12'd1;
-                    g_row_ptr <= g_row_ptr + w_stride;
-                end
-                G_Q: begin
-                    g_wseq <= g_wseq + 1;
-                    g_phase <= G_X;
-                    g_stripe <= 0;
-                    g_row <= 0;
-                    g_row_ptr <= g_xb;
-                    g_xstripe_ptr <= g_xb;
-                end
-                G_X: if (!g_x_last) begin
-                    g_row <= g_row + 12'd1;
-                    g_row_ptr <= g_row_ptr + x_stride;
-                end else begin
-                    g_row <= 0;
+                    x_row <= 0;
                     g_xseq <= g_xseq + 1;
-                    if (g_stripe_left > 8) begin
-                        g_stripe <= g_stripe + 12'd8;
-                        g_xstripe_ptr <= g_xstripe_ptr + (x_stride << 3);
-                        g_row_ptr <= g_xstripe_ptr + (x_stride << 3);
-                    end else if (g_slab_left > 64) begin
-                        g_slab <= g_slab + 12'd64;
-                        g_wslab_ptr <= g_wslab_ptr + slab_step;
-                        g_row_ptr <= g_wslab_ptr + slab_step;
-                        g_q_ptr <= g_q_ptr + 32'd768;
-                        g_phase <= G_W;
-                    end else if (g_batch + 1 != batches) begin
-                        g_batch <= g_batch + 1;
-                        g_slab <= 0;
-                        g_wb <= g_wb + w_bstride;
-                        g_xb <= g_xb + x_bstride;
-                        g_wslab_ptr <= g_wb + w_bstride;
-                        g_row_ptr <= g_wb + w_bstride;
-                        g_q_ptr <= desc[5];
-                        g_phase <= G_W;
-                    end else g_phase <= G_DONE;
+                    if (x_stripe_left > 8) begin
+                        x_stripe <= x_stripe + 12'd8;
+                        x_stripe_ptr <= x_stripe_ptr + (x_stride << 3);
+                        x_row_ptr <= x_stripe_ptr + (x_stride << 3);
+                    end else if (x_slab_left > 64) begin
+                        x_slab <= x_slab + 12'd64;
+                        x_stripe <= 0;
+                        x_stripe_ptr <= x_xb;
+                        x_row_ptr <= x_xb;
+                    end else if (x_batch + 1 != batches) begin
+                        x_batch <= x_batch + 1;
+                        x_slab <= 0;
+                        x_stripe <= 0;
+                        x_xb <= x_xb + x_bstride;
+                        x_stripe_ptr <= x_xb + x_bstride;
+                        x_row_ptr <= x_xb + x_bstride;
+                    end else x_run <= 0;
+                end
+            end
+            if (g_fire && pick_w) case (w_phase)
+                WP_W: if (w_last_row) begin
+                    w_row <= 0;
+                    w_phase <= WP_Q;
+                end else begin
+                    w_row <= w_row + 12'd1;
+                    w_row_ptr <= w_row_ptr + w_stride;
+                end
+                WP_Q: begin
+                    g_wseq <= g_wseq + 1;
+                    if (w_slab_left > 64) begin
+                        w_slab <= w_slab + 12'd64;
+                        w_slab_ptr <= w_slab_ptr + slab_step;
+                        w_row_ptr <= w_slab_ptr + slab_step;
+                        w_q_ptr <= w_q_ptr + 32'd768;
+                        w_phase <= WP_W;
+                    end else if (w_batch + 1 != batches) begin
+                        w_batch <= w_batch + 1;
+                        w_slab <= 0;
+                        w_wb <= w_wb + w_bstride;
+                        w_slab_ptr <= w_wb + w_bstride;
+                        w_row_ptr <= w_wb + w_bstride;
+                        w_q_ptr <= desc[5];
+                        w_phase <= WP_W;
+                    end else w_phase <= WP_DONE;
                 end
                 default: ;
             endcase
@@ -449,50 +491,64 @@ module npu_dispatch (
                 row_bytes <= row_next;
                 if (row_end) begin
                     seg_pending <= 1;
-                    seg_addr <= c_row_ptr;
-                    seg_len <= c_tile_n;
+                    seg_addr <= ctx_ptr[ctx_rd];
+                    seg_len <= r_tile_n;
                     seg_data <= row_next;
-                    c_row_ptr <= c_row_ptr + y_stride;
+                    ctx_ptr[ctx_rd] <= ctx_ptr[ctx_rd] + y_stride;
                 end
             end
             if (seg_pending && seg_ready) seg_pending <= 0;
             if (abort) seg_pending <= 0; // Not yet handed to the writer.
 
+            if (tile_fire) begin
+                ctx_ptr[ctx_wr] <= c_ystripe_ptr + {20'b0, c_slab} + {26'b0, c_group, 4'b0};
+                ctx_n[ctx_wr] <= c_tile_n;
+                ctx_wrel[ctx_wr] <= c_last_group && c_last_stripe;
+                ctx_wr <= ctx_wr + 1'b1;
+            end
+            if (tile_done) begin
+                ctx_rd <= ctx_rd + 1'b1;
+                if (ctx_wrel[ctx_rd]) w_consumed <= w_consumed + 1;
+            end
+            ctx_count <= ctx_count + {2'b0, tile_fire} - {2'b0, tile_done};
+            // The engine is idle again after the last tile of an X stripe:
+            // that tile's FEED is over, so the X slot may be reloaded.
+            if (x_rel_pending && tile_ready) begin
+                x_consumed <= x_consumed + 1;
+                x_rel_pending <= 0;
+            end
+            if (tile_fire && c_last_group) x_rel_pending <= 1;
+
             case (c_state)
-                C_WAIT: if (abort) c_state <= C_DONE;
+                C_WAIT: if (abort) c_state <= C_END;
                     else if (inputs_loaded) c_state <= C_TILE;
-                C_TILE: if (abort) c_state <= C_DONE;
-                    else if (tile_ready) begin
-                        c_row_ptr <= c_ystripe_ptr + {20'b0, c_slab} + {26'b0, c_group, 4'b0};
-                        c_state <= C_RES;
-                    end
-                C_RES: if (tile_done) begin
-                    if (abort) c_state <= C_DONE;
-                    else if (c_group_left > 16) begin
-                        c_group <= c_group + 2'd1;
-                        c_state <= C_TILE;
-                    end else begin
-                        c_group <= 0;
-                        x_consumed <= x_consumed + 1;
-                        c_state <= C_WAIT;
-                        if (c_stripe_left > 8) begin
-                            c_stripe <= c_stripe + 12'd8;
-                            c_ystripe_ptr <= c_ystripe_ptr + (y_stride << 3);
-                        end else begin
-                            w_consumed <= w_consumed + 1;
-                            c_stripe <= 0;
-                            if (c_slab_left > 64) begin
-                                c_slab <= c_slab + 12'd64;
-                                c_ystripe_ptr <= c_yb;
-                            end else if (c_batch + 1 != batches) begin
-                                c_batch <= c_batch + 1;
-                                c_slab <= 0;
-                                c_yb <= c_yb + y_bstride;
-                                c_ystripe_ptr <= c_yb + y_bstride;
-                            end else c_state <= C_DONE;
+                C_TILE: if (abort) c_state <= C_END;
+                    else if (tile_fire) begin
+                        if (!c_last_group) c_group <= c_group + 2'd1;
+                        else begin
+                            c_group <= 0;
+                            c_xseq <= c_xseq + 1;
+                            c_state <= C_WAIT;
+                            if (!c_last_stripe) begin
+                                c_stripe <= c_stripe + 12'd8;
+                                c_ystripe_ptr <= c_ystripe_ptr + (y_stride << 3);
+                            end else begin
+                                c_wseq <= c_wseq + 1;
+                                c_stripe <= 0;
+                                if (c_slab_left > 64) begin
+                                    c_slab <= c_slab + 12'd64;
+                                    c_ystripe_ptr <= c_yb;
+                                end else if (c_batch + 1 != batches) begin
+                                    c_batch <= c_batch + 1;
+                                    c_slab <= 0;
+                                    c_yb <= c_yb + y_bstride;
+                                    c_ystripe_ptr <= c_yb + y_bstride;
+                                end else c_state <= C_END;
+                            end
                         end
                     end
-                end
+                // Every accepted tile's results collected (or dropped on abort).
+                C_END: if (ctx_count == 0) c_state <= C_DONE;
                 default: ;
             endcase
 
@@ -562,14 +618,18 @@ module npu_dispatch (
                     chk_tensor <= chk_tensor + 2'd1;
                     if (chk_tensor == 2'd3) begin
                         y_touched <= 1;
-                        g_phase <= G_W;
-                        g_batch <= 0; g_slab <= 0; g_stripe <= 0; g_row <= 0;
-                        g_wb <= desc[3]; g_xb <= desc[2];
-                        g_wslab_ptr <= desc[3]; g_row_ptr <= desc[3];
-                        g_q_ptr <= desc[5];
+                        w_phase <= WP_W;
+                        w_batch <= 0; w_slab <= 0; w_row <= 0;
+                        w_wb <= desc[3]; w_slab_ptr <= desc[3]; w_row_ptr <= desc[3];
+                        w_q_ptr <= desc[5];
+                        x_run <= 1;
+                        x_batch <= 0; x_slab <= 0; x_stripe <= 0; x_row <= 0;
+                        x_xb <= desc[2]; x_stripe_ptr <= desc[2]; x_row_ptr <= desc[2];
                         g_wseq <= 0; g_xseq <= 0;
                         w_loaded <= 0; x_loaded <= 0;
                         w_consumed <= 0; x_consumed <= 0;
+                        c_xseq <= 0; c_wseq <= 0; x_rel_pending <= 0;
+                        ctx_rd <= 0; ctx_wr <= 0; ctx_count <= 0;
                         s_idx <= 0; q_word <= 0; q_col <= 0;
                         c_state <= C_WAIT;
                         c_batch <= 0; c_slab <= 0; c_stripe <= 0; c_group <= 0;

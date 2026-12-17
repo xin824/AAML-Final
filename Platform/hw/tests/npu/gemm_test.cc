@@ -111,9 +111,18 @@ class Bench {
       dut.result_ready = stalls >= 7 && step % 11 < 7;
       dut.eval();
       if (drive_loader) {
-        if ((dut.x_valid && (dut.x_ready != (dut.x_slot != xs))) ||
-            (dut.w_valid && (dut.w_ready != (dut.w_slot != ws))) ||
-            (dut.q_valid && (dut.q_ready != (dut.q_slot != ws)))) {
+        // While the tile computes (engine not idle) its X/W/Q slots are
+        // locked; afterwards the engine streams results from its own copy,
+        // and only the Q slot stays locked until the last result is issued
+        // (more than the 7 pipeline stages still to come).
+        const bool busy = !dut.tile_ready;
+        const bool issuing = received + 7 < m * n;
+        if ((dut.x_valid && dut.x_slot == xs && dut.x_ready && busy) ||
+            (dut.w_valid && dut.w_slot == ws && dut.w_ready && busy) ||
+            (dut.q_valid && dut.q_slot == ws && dut.q_ready && (busy || issuing)) ||
+            (dut.x_valid && dut.x_slot != xs && !dut.x_ready) ||
+            (dut.w_valid && dut.w_slot != ws && !dut.w_ready) ||
+            (dut.q_valid && dut.q_slot != ws && !dut.q_ready)) {
           throw std::runtime_error("slot ownership");
         }
       }
@@ -143,9 +152,10 @@ class Bench {
         ++received;
       }
       Tick();
-      if (dut.tile_done || dut.tile_ready) {
-        if (!dut.tile_done || !dut.tile_ready || dut.result_valid || received != m * n ||
-            stalls < 7) {
+      // The engine may take the next tile (tile_ready) while this tile's
+      // results still stream; tile_done marks the last result.
+      if (dut.tile_done) {
+        if (!dut.tile_ready || dut.result_valid || received != m * n || stalls < 7) {
           throw std::runtime_error("early/late tile completion");
         }
         dut.x_valid = dut.w_valid = dut.q_valid = 0;
@@ -199,11 +209,14 @@ int main(int argc, char** argv) {
       d.q_bias = next_ref.qparams[0].bias;
       d.q_mult = next_ref.qparams[0].multiplier;
       d.q_shift = next_ref.qparams[0].shift;
-    } else {
-      // Deliberately present illegal writes to slot 0 during compute/stalls.
+    } else if (!d.tile_ready) {
+      // Deliberately present illegal writes to slot 0 while the engine
+      // computes the tile (its slots are locked until it is idle again).
       d.x_slot = d.w_slot = d.q_slot = 0;
       d.x_data = d.w_data = 99;
       d.q_bias = 10000;
+    } else {
+      d.x_valid = d.w_valid = d.q_valid = 0;
     }
   });
   sim.Tile(next, next_ref, 1, 1, 0, 0, 0);  // No idle-time writes for this tile.

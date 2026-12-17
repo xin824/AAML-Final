@@ -85,6 +85,8 @@ v1 使用 **8×16 PE**。一個 weight slab 最多 64 個輸出欄（4 組 16 �
 
 **PE 內是 output-stationary。** 同一個輸出在 K 方向的 INT32 partial sum 留在 PE；X 和 W 隨 K 送入。**片上有 weight reuse**：B 將一個 W slab 從 DDR 載入一次，重用於該 batch 的所有 M stripes，再換下一個 slab。Ping-pong slot 讓下一塊資料可在當前 tile 計算時載入。
 
+**載入和輸出都與計算重疊。** B 的 W 與 X 載入是兩條獨立的命令流（共用讀取埠）：X 優先，X 兩個 slot 都滿時由 W 填空檔，所以下一個 W slab 在目前 slab 計算時就載入。A 在一個 microtile 的 FLUSH 後把 partial sum 複製到輸出暫存，PE 立即接下一個 microtile，requant 與結果輸出和下一個 microtile 的計算同時進行；B 依每個 tile 的 context 收結果，W slot（含 Qparams）在該 slab 最後一個 tile 的結果輸出完才釋放。
+
 C 不傳 PE 數量、slab 寬度或 BRAM 容量，也不按 tile 拆指令。上述數字是 A/B 的 v1 配置，不是 HW/SW ABI。
 
 ## 6. Cache coherence：由 B 用硬體處理
