@@ -177,3 +177,16 @@ make -C Platform/hw/tests/npu test
 
 - 分析：模擬器量到 LayerNorm 每筆 43.9M 個指令、板上 78.7M cycles（CPI 1.79），每個元素約 46 個指令。把查表換成整數運算反而更慢，表示加大 cache 後瓶頸已經不在 miss，而在指令數；迴圈展開主要省下指標遞增和分支。
 - 最終驗證：`make sw_build` 預設 build，先把 DDR 填 `0xFF` 再跑：**5/5 PASS，共 586,615,438 cycles**（每筆約 117.3M）。比 128 KiB 起點的 681.1M 快 13.9%，比模板 263.12G 約快 449×。
+
+**C：純軟體的第二輪調整（2026-12-17）**：硬體仍用 B 的 `d35bf7a`。每一項單獨上板量測（profiling build，test 0），且全部在 host_sim 對原始模型 BIT-EXACT。
+
+| 項目 | 改動 | 每筆總 cycles | 結果 |
+| --- | --- | --- | --- |
+| 起點（`a75456d`） | | 117.3M | |
+| LayerNorm 查表 base 指標固定在單一暫存器（`AAML_LN_PTR=1`） | 每個元素少 3 個指令；LN 61.2M→58.6M | 114.6M | 保留 |
+| SOFTMAX exp 表反向存放、指標走訪、拿掉下界 clamp（`AAML_SOFTMAX_REV=1`） | SOFTMAX 16.4M→15.9M | 114.3M | 保留 |
+| 剩下 2 個殘差 ADD 也併進 LayerNorm（`rewrite_model` 的 shape 判斷改成「元素數和最後一維相同」） | ADD op 消失（−3.8M），LN +1.6M；94→92 個 op | 112.1M | 保留 |
+| LayerNorm 一次讀 4 byte（原本列為候選） | 拆開 signed byte 要 2 個指令，比 `lb` 多 | — | 沒做 |
+
+- 最終驗證：`make sw_build` 預設 build，先把 DDR 填 `0xFF` 再跑：**5/5 PASS，共 560,820,873 cycles**（每筆約 112.2M），比 `a75456d` 的 586.6M 快 4.4%。
+- FC（NPU）量測：`APP_DEFINES="-DTFLM_OP_PROFILE -DNPU_JOB_PROF"` 會在每筆 test 後印出每種矩陣大小的 NPU 工作 cycles（預設 build 不含這段）。目前每筆 NPU 合計 29.4M，主要損失是換 W slab 時的等待（約 4.2M）和 tile 輸出時陣列閒置（約 4.5M）。

@@ -567,7 +567,8 @@ static int FuseAddIntoLayerNorm() {
       if (!Int8(a) || !Int8(b) || !Int8(x)) continue;
       const int cols = T(x)->shape.back();
       auto elems = [](int t) { int e = 1; for (int d : T(t)->shape) e *= d; return e; };
-      auto full = [&](int t) { return T(t)->shape == T(x)->shape; };
+      // Same elements in the same row-major order (e.g. [125,512] vs [1,125,512]).
+      auto full = [&](int t) { return T(t)->shape.back() == cols && elems(t) == elems(x); };
       auto rowvec = [&](int t) { return T(t)->shape.back() == cols && elems(t) == cols; };
       bool swap = false;
       if (!full(a)) { if (!full(b)) continue; swap = true; }

@@ -29,7 +29,9 @@ never on input values, and are mathematically equivalent for any input:
    RSQRT, MUL, MUL, MUL, SUB, ADD) becomes one `AAML_LAYERNORM` custom op (see below).
 4. **Residual ADD → LayerNorm.** When a LayerNorm input is a residual `ADD(a, b)` used only
    by that LayerNorm, the ADD is folded into the `AAML_LAYERNORM` op (it gets `a`, `b`
-   and the ADD's output quantization) and computed row by row inside it.
+   and the ADD's output quantization) and computed row by row inside it. An operand may
+   be written with a different but equivalent shape (e.g. `[125,512]` vs `[1,125,512]`:
+   same element count and last dimension), so all 17 residual ADDs are folded.
 5. **Attention-scale MUL → SOFTMAX.** The `MUL(x, constant scalar)` that feeds each
    remaining SOFTMAX is replaced by a 256-entry int8 table (computed with the reference MUL
    arithmetic) given to SOFTMAX as a second input; the softmax kernel looks values up.

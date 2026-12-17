@@ -16,6 +16,45 @@
 #endif
 
 static NpuStats g_stats;
+
+#ifdef NPU_JOB_PROF
+// Per-shape job timing (diagnostics only): mcycle from START to DONE.
+static inline uint32_t prof_now() {
+  uint32_t v;
+  asm volatile("csrr %0, mcycle" : "=r"(v));
+  return v;
+}
+struct ProfShape { uint32_t m, n, k, b, count; uint64_t cycles; };
+static ProfShape g_prof[16];
+static int g_prof_n;
+static void prof_add(const NpuDesc* d, uint32_t cyc) {
+  const uint32_t* v = d->w;
+  int i = 0;
+  for (; i < g_prof_n; ++i)
+    if (g_prof[i].m == v[NPU_D_M] && g_prof[i].n == v[NPU_D_N] &&
+        g_prof[i].k == v[NPU_D_K] && g_prof[i].b == v[NPU_D_BATCH]) break;
+  if (i == g_prof_n) {
+    if (g_prof_n == 16) return;
+    g_prof[i] = ProfShape{v[NPU_D_M], v[NPU_D_N], v[NPU_D_K], v[NPU_D_BATCH], 0, 0};
+    ++g_prof_n;
+  }
+  g_prof[i].count++;
+  g_prof[i].cycles += cyc;
+}
+extern "C" void npu_prof_reset(void) { g_prof_n = 0; }
+extern "C" void npu_prof_print(void) {
+  uint64_t t = 0;
+  printf("NPU jobs:   M    N    K  B count  cycles\n");
+  for (int i = 0; i < g_prof_n; ++i) {
+    const ProfShape& p = g_prof[i];
+    t += p.cycles;
+    printf("NPUJOB %4lu %4lu %4lu %2lu %5lu %lu\n", (unsigned long)p.m,
+           (unsigned long)p.n, (unsigned long)p.k, (unsigned long)p.b,
+           (unsigned long)p.count, (unsigned long)p.cycles);
+  }
+  printf("NPUJOB total %lu\n", (unsigned long)t);
+}
+#endif
 #ifndef NPU_TRACE_DEFAULT
 #define NPU_TRACE_DEFAULT 0
 #endif
@@ -101,6 +140,9 @@ int npu_run(NpuDesc* d, const void* x, const void* w, void* y) {
   if (g_trace) print_desc("start", d, 0);
 
   // v1 is synchronous, so the NPU should never be busy here; retry anyway.
+#ifdef NPU_JOB_PROF
+  const uint32_t prof_t0 = prof_now();
+#endif
   uint32_t r;
   uint32_t tries = 0;
   while ((r = npu_start(d)) == NPU_START_REJECT_BUSY) {
@@ -133,6 +175,9 @@ int npu_run(NpuDesc* d, const void* x, const void* w, void* y) {
       return -1;
     }
   }
+#ifdef NPU_JOB_PROF
+  prof_add(d, prof_now() - prof_t0);
+#endif
   if (g_trace) printf("npu: done polls=%lu\n", (unsigned long)polls);
   ++g_stats.jobs;
   g_stats.macs += (uint64_t)d->w[NPU_D_M] * d->w[NPU_D_N] * d->w[NPU_D_K] *

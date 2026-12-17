@@ -64,6 +64,17 @@
 #else
 #define AAML_UNROLL
 #endif
+// AAML_LN_PTR: 1 = hide each centered table base behind an empty asm so the
+// compiler keeps it in one register (one add less per lookup), and keep
+// beta's SUB row as a pointer (one add less per element).
+#ifndef AAML_LN_PTR
+#define AAML_LN_PTR 1
+#endif
+#if AAML_LN_PTR
+#define AAML_OPAQUE(p) asm("" : "+r"(p))
+#else
+#define AAML_OPAQUE(p) (void)0
+#endif
 #ifndef AAML_LN_ARITH
 #define AAML_LN_ARITH 0
 #endif
@@ -130,6 +141,7 @@ struct LnData {
   // SUB(beta, t129) table: rows for the distinct beta values only.
   int8_t* subtab;        // [nb][256]
   int32_t* sub_row;      // [n] offset of beta[c]'s row + 128
+  const int8_t** sub_ptr;  // [n] subtab + sub_row[c] (AAML_LN_PTR)
   int16_t* gz;           // [n] gamma[c] - zp
   // Row caches.
   int last_mean;
@@ -441,6 +453,12 @@ TfLiteStatus LnPrepare(TfLiteContext* context, TfLiteNode* node) {
         row[t] = Sub(static_cast<int8_t>(v - 128), static_cast<int8_t>(t - 128), d->sub);
     }
     for (int c = 0; c < n; ++c) d->sub_row[c] = row_of[b->data.int8[c] + 128] * 256 + 128;
+#if AAML_LN_PTR
+    d->sub_ptr = static_cast<const int8_t**>(
+        context->AllocatePersistentBuffer(context, n * sizeof(const int8_t*)));
+    TF_LITE_ENSURE(context, d->sub_ptr);
+    for (int c = 0; c < n; ++c) d->sub_ptr[c] = d->subtab + d->sub_row[c];
+#endif
     mc->DeallocateTempTfLiteTensor(g);
     mc->DeallocateTempTfLiteTensor(b);
   }
@@ -607,8 +625,10 @@ TfLiteStatus LnEvalLut(TfLiteContext* context, TfLiteNode* node) {
   const int32_t* sub_row = d->sub_row;
 #if AAML_LN_LUT >= 2
   // Centered views: index [a * 256 + b] with a, b in [-128, 127].
-  const int8_t* const mul128 = d->mul128 + 128 * 256 + 128;
-  const int8_t* const addtab = d->addtab + 128 * 256 + 128;
+  const int8_t* mul128 = d->mul128 + 128 * 256 + 128;
+  const int8_t* addtab = d->addtab + 128 * 256 + 128;
+  AAML_OPAQUE(mul128);
+  AAML_OPAQUE(addtab);
 #endif
 #if AAML_LN_LUT == 1
   const int32_t zx = d->m128.z1, z127 = d->m128.z2, zo128 = d->m128.zo;
@@ -625,7 +645,8 @@ TfLiteStatus LnEvalLut(TfLiteContext* context, TfLiteNode* node) {
   const int32_t* add_sc2 = d->add_sc2 + 128;
 #endif
   const int8_t* other = nullptr;
-  const int8_t* const addx = d->fused_add ? d->addx + 128 * 256 + 128 : nullptr;
+  const int8_t* addx = d->fused_add ? d->addx + 128 * 256 + 128 : nullptr;
+  AAML_OPAQUE(addx);
   if (d->fused_add) other = micro::GetTensorData<int8_t>(micro::GetEvalInput(context, node, kAddOther));
   for (int r = 0; r < rows; ++r, y += n) {
     const int8_t* x;
@@ -671,6 +692,7 @@ TfLiteStatus LnEvalLut(TfLiteContext* context, TfLiteNode* node) {
     const int8_t mean = MeanOf(sum, n, d->mean1);
 #endif
     const int8_t* sqtab = d->sqall + (mean + 128) * 256 + 128;
+    AAML_OPAQUE(sqtab);
     int32_t sum2 = 0;
     AAML_UNROLL
     for (int c = 0; c < n; ++c) sum2 += sqtab[x[c]];
@@ -686,10 +708,18 @@ TfLiteStatus LnEvalLut(TfLiteContext* context, TfLiteNode* node) {
     const int8_t rs = d->rsqtab[var + 128];
     const int8_t* t127 = d->t127all + (rs + 128) * n;
     const int8_t* t129tab = d->t129all + (mean + 128) * 256 + 128;
+    AAML_OPAQUE(t129tab);
+#if AAML_LN_PTR
+    const int8_t* const* sub_ptr = d->sub_ptr;
+#endif
     AAML_UNROLL
     for (int c = 0; c < n; ++c) {
       const int32_t t7 = t127[c];
+#if AAML_LN_PTR
+      const int32_t t130 = sub_ptr[c][t129tab[t7]];
+#else
       const int32_t t130 = subtab[sub_row[c] + t129tab[t7]];
+#endif
 #if AAML_LN_LUT == 1
       const int32_t t128 = Clamp8(zo128 + AAML_RQ((x[c] - zx) * (t7 - z127), rq128, d));
       y[c] = static_cast<int8_t>(
