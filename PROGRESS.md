@@ -244,3 +244,22 @@ make -C Platform/hw/tests/npu test
   - host_sim 對原始模型 5 筆 public + 30 筆隨機輸入 BIT-EXACT。
   - 上板：75 個 LayerNorm 工作（4,800,000 bytes）和 10 個 SOFTMAX 工作（1,250,000 bytes）逐 byte 和 CPU 路徑比對，0 個不同；NPU 壓力測試與「store 緊接 `START`」race 測試各 48/48；平台測試和之前相同（只有已知的 NPU stub check）。
 - 下一步：FC 占 77%。PE 現在每個用 2 顆 DSP（乘法、累加各一），合成 1 顆就能把陣列加大到約兩倍；同時要加大 K=512 時的 W slab，減少 X 重複載入。
+
+**A/B：PE 陣列 7×32、FC 改成 X 常駐（2026-12-18）**：起點是 `78dc288`。同一塊板子、預設 `make run` 韌體、65 MHz，5/5 PASS。
+
+| 項目 | 5 筆 cycles | 相對起點 |
+| --- | --- | --- |
+| `78dc288` | 135,181,234 | |
+| + 7×32 PE、X 常駐 FC、TANH 查表（新 bitstream） | **93,119,831** | **−31.1%（快 1.45×）** |
+
+每種 op（test 0，profiling build）：FULLY_CONNECTED 20.9M → **12.8M**、TANH 0.43M → **0.01M**、BATCH_MATMUL 0.92M → 0.97M，其餘不變；合計 27.1M → **18.6M**。
+
+- 為什麼能加大陣列：原本每個 PE 用兩顆 DSP（乘法一顆、累加一顆），合成報告顯示 240 顆 DSP 全用完。改寫後乘法與累加在同一顆 DSP（tile 的第一個 K 元素讓累加器從頭開始），224 個 PE 只用 224 顆，加上 requant 4 顆、CPU 4 顆共 232/240。LUT、BRAM 都沒有增加。
+- `npu_gemm.v`（A 的模組）：陣列 8×16 → 7×32；每個 PE 在 tile 的最後一個 K 元素經過後自己存下結果，下一個 tile 不必等陣列排空。W 緩衝的 lane 排列讓 32 欄每 cycle 各讀一個 lane；slab 寬度隨 K 改變（K≤512 時 256 欄）。LayerNorm 查表沿用原本的位址排列。A 的 `gemm_test.cc` 依新尺寸調整後全部 PASS（含 INT32 中間值）。
+- `npu_dispatch.v`：stripe 7 列、tile 32 欄（一列結果分成兩段寫回）。FC 在 M≥32 時改成 X 常駐：整個 X 只載入一次放進 W 緩衝，W 的列每 7 個連同 Qparams 流經 X slots，結果逐欄讀出。原本 K=2048 的 FFN2 每次要讀 3.1 MB（X 每個 W slab 重讀一次），現在 1.25 MB。運算、捨入完全相同。
+- 模擬（`make -C Platform/hw/tests/npu test` 全部 PASS，新增真實大小的 FC 與 X 常駐邊界案例：M=32、33、100，N=125，未對齊與奇數 stride）：125×512×512 289K → 175K、FFN1 1,117K → 624K、FFN2 1,112K → 697K cycles。舊版這三種 FC 在板上量到的 cycles 和模擬相差 1% 以內。QK（K=64）155K，比原本 129K 慢：K 很短時受結果輸出速度限制，每筆推論多約 5 萬 cycles。
+- `tanh.cc`（新 patch）：Prepare 用參考 int8 Tanh 算出 256 種輸入的輸出，Eval 查表；host build 每次執行都和參考實作比對。
+- timing：WNS +0.212 ns、WHS +0.008 ns，0 條違規；LUT 67.6%、slice 97.2%、BRAM 90.7%、DSP 96.7%。
+- 驗證：
+  - 上板：一筆推論的 38 個 FC 工作（3,142,146 bytes，含 X 常駐與一般模式）逐 byte 和 CPU 參考實作比對，0 個不同；NPU 壓力測試與「store 緊接 `START`」race 測試各 48/48；平台測試和之前相同。
+  - host_sim 對原始模型 5 筆 public + 30 筆隨機輸入 BIT-EXACT。

@@ -98,21 +98,23 @@ A 依[模板的 MultiplyByQuantizedMultiplier](./tflite-micro/tensorflow/lite/ke
 
 **C 每個 FC 或 BMM 只送一次 `START`，NPU 跑完整個 operator，包含所有 heads。** B 負責 AXI burst、DDR 位址生成、排 batch／weight slab／activation stripe、ping-pong slot 和結果寫回。A 負責 local BRAM banking、PE microtile、partial sum、requant 和 tile 內的結果輸出。B 直接填 A 的 local tile slots，不在 DMA 外再複製一套 A/W tile buffer。
 
-v1 使用 **8×16 PE**。一個 weight slab 最多 64 個輸出欄（4 組 16 欄），一個 activation stripe 最多 8 個輸入列；兩者都容納完整 K，按最大 `K=2048` 配置：
+目前使用 **7×32 PE**（最初的 v1 是 8×16），每個 PE 是一顆 DSP48：乘法與累加在同一顆 DSP 內，tile 的第一個 K 元素讓累加器從頭開始。一個 microtile 是 7 列 × 32 欄。一個 W slot 每個 byte lane 有 2048 個 word，所以 slab 寬度隨 K 而定：K=2048 時 64 欄，K≤512 時 256 欄；activation stripe 是 7 列。兩者都容納完整 K：
 
 | 片上儲存 | Ping-pong 兩份的 INT8 payload |
 | --- | ---: |
-| W：每 slot `64 × 2048` | 256 KiB |
-| X：每 slot `8 × 2048` | 32 KiB |
+| W：每 slot `64 × 2048`（K≤512 時 `256 × 512`） | 256 KiB |
+| X：每 slot `8 × 2048`（用 7 列） | 32 KiB |
 | 合計（不含 Qparams、結果和控制） | 288 KiB |
 
 **PE 內是 output-stationary。** 同一個輸出在 K 方向的 INT32 partial sum 留在 PE；X 和 W 隨 K 送入。**片上有 weight reuse**：B 將一個 W slab 從 DDR 載入一次，重用於該 batch 的所有 M stripes，再換下一個 slab。Ping-pong slot 讓下一塊資料可在當前 tile 計算時載入。
+
+**FC 在 M≥32 時改成 X 常駐。** 整個 X（M≤125 列，每列 K bytes）只載入一次，放進 W 緩衝當成它的欄；W 的列每 7 個一組（7 個輸出特徵）連同這 7 筆 Qparams 依序流經 X slots。這時 microtile 的列是輸出特徵、欄是 token，結果逐欄讀出，同一個 token 的 7 個特徵是 Y 中連續的 bytes。X 和 W 都只從 DDR 讀一次；W 常駐時 X 要每個 W slab 重讀一次，K=2048 的 FFN2 因此受頻寬限制。運算和捨入完全相同，只是排程方向不同。
 
 **LayerNorm 引擎（B，`npu_ln.v`）。** LAYERNORM 工作不用 PE，改把 4 張 64 KB 隨機查找表（殘差 ADD、SUB、`MUL(x, t127)`、最終 ADD）載入 GEMM 的 W 緩衝；每張表占 4 個 bank，因此每 cycle 每張表可查一次，彼此不衝突。每列依序：讀 X／other 查 ADD 表並加總 → 門檻二分搜尋得 mean → 讀該 mean 的 SQDIFF 列、每 cycle 4 個元素加總 → 二分搜尋得 variance 與 r → 讀該 r 的 `MUL(r, gamma)` 列 → 每 cycle 1 個元素查三張表輸出 Y。mean 與 r 和上一列相同時不重讀該列的表。GEMM 與 LayerNorm 共用讀寫 DMA，兩種工作不會同時執行。
 
 **SOFTMAX 引擎（B，`npu_softmax.v`）。** 每列四步：讀入時查 `lut` 並求最大值；每 cycle 4 個元素查 `exp_acc` 並加總；算倒數；每 cycle 輸出 1 個元素。倒數的 7 次乘法和每個輸出的乘法都送進 GEMM 的 requant 管線（SRDHM、RoundingDivideByPOT、加 zero-point、clamp 正好相同），不另外使用 DSP。兩個列緩衝交替使用，計算目前這一列時載入下一列。
 
-**載入和輸出都與計算重疊。** B 的 W 與 X 載入是兩條獨立的命令流（共用讀取埠）：X 優先，X 兩個 slot 都滿時由 W 填空檔，所以下一個 W slab 在目前 slab 計算時就載入。A 在一個 microtile 的 FLUSH 後把 partial sum 複製到輸出暫存，PE 立即接下一個 microtile，requant 與結果輸出和下一個 microtile 的計算同時進行；B 依每個 tile 的 context 收結果，W slot（含 Qparams）在該 slab 最後一個 tile 的結果輸出完才釋放。
+**載入和輸出都與計算重疊。** B 的 W 與 X 載入是兩條獨立的命令流（共用讀取埠）：X 優先，X 兩個 slot 都滿時由 W 填空檔，所以下一個 W slab 在目前 slab 計算時就載入。每個 PE 在收到一個 tile 的最後一個 K 元素後，自己把累加結果存進結果暫存器，所以下一個 tile 緊接著送入陣列，不必等陣列排空；requant 與結果輸出和下一個 tile 的計算同時進行。只有在上一個 tile 的結果還沒全部送進 requant 管線時，下一個 tile 的最後一個 K 元素才會等待。B 依每個 tile 的 context 收結果，W slot（含 Qparams）在該 slab 最後一個 tile 的結果輸出完才釋放。
 
 C 不傳 PE 數量、slab 寬度或 BRAM 容量，也不按 tile 拆指令。上述數字是 A/B 的 v1 配置，不是 HW/SW ABI。
 

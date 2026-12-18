@@ -62,9 +62,14 @@ Verification: outputs are bit-identical to the original model on the 5 public te
   pass (`make -C Platform/hw/tests/npu test`).
 - **NPU loads and outputs overlap the computation** (`npu_dispatch.v`, `npu_gemm.v`): W and X
   loads are two command streams sharing the read port, so the next W slab loads while the
-  current one is used; the GEMM copies each microtile's sums out of the PE array after its
-  drain and starts the next microtile while the results are requantized and written.
+  current one is used; each PE stores its sum when a tile's last K element has passed, so
+  the next tile follows immediately while the results are requantized and written.
   Descriptor ABI, AXI interface and clock are unchanged.
+- **7×32 PE array, one DSP48 per PE** (`npu_gemm.v`, `npu_dispatch.v`): multiply and
+  accumulate share one DSP (224 PEs, 1.75× the original 8×16 array, same DSP budget). FC
+  jobs with M ≥ 32 run X-stationary: the activations are loaded once into the W buffer and
+  the weight rows stream through, so every byte of X and W is read from DDR once. Same
+  arithmetic and rounding; only the schedule changes (`DESIGN.md` §5).
 - **LayerNorm and softmax engines in the NPU** (`npu_ln.v`, `npu_softmax.v`): started by the
   same `START` instruction and 96-byte descriptor as a matrix job (`DESIGN.md` §1), using the
   NPU's existing 32-bit AXI master. Both compute exactly what the CPU kernels compute, from
@@ -79,7 +84,7 @@ Verification: outputs are bit-identical to the original model on the 5 public te
   the first completes (a registered signal) instead of on the D-cache's combinational tag hit
   (`PipelineCtrl.v`; one more cycle for back-to-back loads/stores, same results). A
   random-program test of the core is in `Platform/hw/tests/cpu` (`make -C
-  Platform/hw/tests/cpu test`). Post-route at 65 MHz: WNS +0.137 ns, WHS +0.013 ns.
+  Platform/hw/tests/cpu test`). Post-route at 65 MHz: WNS +0.212 ns, WHS +0.008 ns.
 - Optional per-op cycle profile: `make -C Platform/sw all BUILD_DIR=$PWD/Platform/build/sw APP_DEFINES=-DTFLM_OP_PROFILE`.
 
 ### Custom memory layout
@@ -98,6 +103,7 @@ integer arithmetic for every possible int8 input, so the results are bit-exact:
   ADD, and integer thresholds that replace the MEAN rounding. The NPU job reads the same
   tables: Prepare copies the small ones into one block and builds the descriptor.
 - `ADD` (`aaml_fast_binary.cc`): a 256×256 int8 table for int8 ADDs with ≥ 64 columns.
+- `TANH` (`tanh.cc`): the reference int8 Tanh evaluated for all 256 input values.
 - `SOFTMAX` (`softmax.cc`): exp() tables over the 256 possible `x - max` values, copied into
   one block together with the 256-entry scale table for the NPU job, and its descriptor.
 - `FULLY_CONNECTED` / `BATCH_MATMUL`: NPU descriptors, bias′ and requantization records
