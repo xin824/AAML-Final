@@ -2,16 +2,24 @@
 
 // Local A/B interface. Load X[row,k], W[slab_col,k], and Q[slab_col] by
 // valid/ready; each A-owned slot has full K. With shared_qparams use Q[0].
-// tile_group selects 16 of the 64 slab columns; a valid tile has 1..8 rows,
-// 1..16 columns and 1..2048 K elements. Results use microtile-local
-// coordinates, row-major, and retain their values until accepted.
-// tile_ready returns as soon as a tile's sums are copied out of the PE array
-// (after FEED and FLUSH), so the next tile can start while this tile's
-// results still stream; tile_done marks this tile's last accepted result.
+// A W slot holds a slab of up to 16 * 2048 / 2^kw_log columns of 4 * 2^kw_log
+// bytes each (kw_log is fixed for a job, 2^kw_log >= K/4); tile_group selects
+// 32 of its columns. A valid tile has 1..7 rows, 1..32 columns and 1..2048 K
+// elements. Results use microtile-local coordinates, row-major, and retain
+// their values until accepted.
+// tile_ready returns as soon as a tile's last K element has been issued, so
+// the next tile computes while this one drains out of the PE array and its
+// results stream; tile_done marks this tile's last accepted result.
 // While a tile computes (tile_ready low) its X/W/Q slots are locked; its Q
 // slot stays locked until its last result has entered the output pipeline.
+// tile_swap (X-stationary FC, see npu_dispatch.v): the W buffer holds the
+// activations and the X slots stream weight rows, so a result row is an output
+// feature and a column a token; Qparams are taken by row and the results are
+// read out column by column.
 module npu_gemm (
     input  wire clk, rst_n,
+
+    input  wire [3:0] kw_log,   // job constant: words per W column = 2^kw_log
 
     input  wire x_valid, x_slot,
     input  wire [2:0] x_row,
@@ -21,21 +29,21 @@ module npu_gemm (
     output wire x_ready,
 
     input  wire w_valid, w_slot,
-    input  wire [5:0] w_col,
+    input  wire [7:0] w_col,
     input  wire [10:0] w_k,
     input  wire [31:0] w_data,
     input  wire [2:0] w_cnt,
     output wire w_ready,
 
     input  wire q_valid, q_slot,
-    input  wire [5:0] q_col,
+    input  wire [7:0] q_col,
     input  wire signed [31:0] q_bias, q_mult, q_shift,
     output wire q_ready,
 
-    input  wire tile_valid, tile_x_slot, tile_w_slot,
-    input  wire [1:0] tile_group,
-    input  wire [3:0] tile_m,
-    input  wire [4:0] tile_n,
+    input  wire tile_valid, tile_x_slot, tile_w_slot, tile_q_slot, tile_swap,
+    input  wire [2:0] tile_group,
+    input  wire [2:0] tile_m,
+    input  wire [5:0] tile_n,
     input  wire [11:0] tile_k,
     input  wire tile_shared_qparams,
     input  wire signed [8:0] tile_x_offset, tile_w_offset,
@@ -46,7 +54,7 @@ module npu_gemm (
     output wire result_valid,
     input  wire result_ready,
     output wire [2:0] result_row,
-    output wire [3:0] result_col,
+    output wire [4:0] result_col,
     output wire signed [7:0] result_data,
     output wire signed [31:0] result_acc, result_biased,
 
@@ -70,57 +78,73 @@ module npu_gemm (
     input  wire [4:0] ext_shift,
     output wire signed [31:0] result_value
 );
-    localparam integer ROWS = 8;
-    localparam integer COLS = 16;
-    // Last BRAM issue -> skew input -> ROWS-1/COLS-1 hops -> product -> sum.
-    localparam integer DRAIN = ROWS - 1 + COLS - 1 + 3;
+    localparam integer ROWS = 7;
+    localparam integer COLS = 32;
+    // Last K element issued -> BRAM -> skew -> ROWS-1/COLS-1 hops -> DSP A/B,
+    // M and P registers -> result register of PE(ROWS-1, COLS-1).
+    localparam integer DRAIN = ROWS - 1 + COLS - 1 + 7;
     localparam integer DRAIN_WIDTH = $clog2(DRAIN + 1);
     localparam integer STAGES = 7;
 
-    localparam [1:0] IDLE = 2'd0, FEED = 2'd1, FLUSH = 2'd2, COPY = 2'd3;
-    reg [1:0] state;
+    localparam IDLE = 1'b0, FEED = 1'b1;
+    reg state;
 
-    reg active_x_slot, active_w_slot, shared_qparams;
-    reg [1:0] active_group;
-    reg [3:0] active_m;
-    reg [4:0] active_n;
+    reg active_x_slot, active_w_slot, active_q_slot, active_swap, shared_qparams;
+    reg [2:0] active_group;
+    reg [2:0] active_m;
+    reg [5:0] active_n;
     reg [11:0] active_k, issue_k;
+    reg [10:0] rd_base0, rd_base1;   // W word of slab column 32g / 32g + 16, k = 0
     reg signed [8:0] x_offset, w_offset;
     reg signed [31:0] zero_point, clamp_min, clamp_max;
-    reg [DRAIN_WIDTH-1:0] drain_left;
 
+    // A tile whose last K element has been issued but whose sums are still on
+    // their way to the PEs' result registers. Its output parameters wait here;
+    // the readout below starts when every PE has its sum.
+    reg cap_pending;
+    reg [DRAIN_WIDTH-1:0] drain_left;
+    reg p_q_slot, p_swap, p_shared;
+    reg [2:0] p_group, p_m;
+    reg [5:0] p_n;
+    reg signed [31:0] p_zero_point, p_min, p_max;
+
+    // Output engine: the PEs' result registers hold the drained tile; o_* are
+    // its parameters.
+    reg o_active;                    // results not yet issued
+    reg o_q_slot, o_swap, o_shared;
+    reg [2:0] o_group;
+    reg [2:0] o_m;
+    reg [5:0] o_n;
+    reg [2:0] o_row;
+    reg [4:0] o_col;
+    reg signed [31:0] o_zero_point, o_min, o_max;
+
+    // A tile's last K element is issued only when the tile before it has
+    // issued all its results to the output pipeline: from then on the PEs
+    // overwrite their result registers with the new tile.
     wire accept_tile = tile_valid && tile_ready;
-    wire issue = state == FEED;
-    reg bram_valid;
+    wire last_k = issue_k + 12'd1 == active_k;
+    wire issue = state == FEED && (!last_k || (!o_active && !cap_pending));
+    reg bram_valid, bram_first, bram_last;
     wire [7:0] x_read [0:ROWS-1];
     wire [7:0] w_read [0:COLS-1];
-
-    // Output engine.  When a tile's FLUSH is over, its sums are copied to
-    // hold[][] (state COPY, once the previous tile's results have all been
-    // issued) and the PE array returns to IDLE for the next tile while the
-    // results stream out of hold through the requantization pipeline.
-    // o_* are the copied tile's parameters.
-    reg signed [31:0] hold [0:ROWS-1][0:COLS-1];
-    reg o_active;                    // hold has results not yet issued
-    reg o_w_slot, o_shared;
-    reg [1:0] o_group;
-    reg [3:0] o_m;
-    reg [4:0] o_n;
-    reg [2:0] o_row;
-    reg [3:0] o_col;
-    reg signed [31:0] o_zero_point, o_min, o_max;
 
     assign tile_ready = state == IDLE;
     assign x_ready = tile_ready || x_slot != active_x_slot;
     assign w_ready = tile_ready || w_slot != active_w_slot;
-    // The output engine still reads the copied tile's Qparams (o_w_slot).
-    assign q_ready = (tile_ready || q_slot != active_w_slot) && !(o_active && q_slot == o_w_slot);
+    // The output engine still reads the drained tiles' Qparams.
+    assign q_ready = (tile_ready || q_slot != active_q_slot) &&
+                     !(o_active && q_slot == o_q_slot) && !(cap_pending && q_slot == p_q_slot);
 
-    // Bank by PE row/column, put both slots in each dual-port RAM.
-    // Read and write addresses use separate ports; active slots are immutable.
-    // Each bank is split into 4 byte lanes (lane = k mod 4) so up to 4
-    // consecutive k can be written in one cycle at any alignment: lane L
-    // takes byte (L - k0) mod 4 of the write, at word k0/4 or k0/4 + 1.
+    // X: bank by PE row, both slots in each dual-port RAM. Read and write
+    // addresses use separate ports; active slots are immutable. Each bank is
+    // split into 4 byte lanes (lane = k mod 4) so up to 4 consecutive k can be
+    // written in one cycle at any alignment: lane L takes byte (L - k0) mod 4
+    // of the write, at word k0/4 or k0/4 + 1.
+    // W: 16 banks of 4 byte lanes. Slab column c lives in bank c mod 16 at word
+    // (c / 16) * 2^kw_log + k/4 of its slot, with byte k in lane
+    // (k + 2 * c[4]) mod 4: in every cycle the 32 columns of a tile read 32
+    // different lanes (columns c and c + 16 two lanes apart).
     genvar r, c, l;
     reg [1:0] read_lane;
     always @(posedge clk) if (issue) read_lane <= issue_k[1:0];
@@ -129,11 +153,13 @@ module npu_gemm (
     assign lk_idx[1] = lk_idx1;
     assign lk_idx[2] = lk_idx2;
     assign lk_idx[3] = lk_idx3;
-    reg [1:0] w_lane [0:3];     // W byte lane per bank group (= per table)
+    reg [1:0] w_lane [0:3];     // LayerNorm: W byte lane per bank group (= per table)
     integer tl;
-    always @(posedge clk) if (ln_mode ? lk_en : issue)
-        for (tl = 0; tl < 4; tl = tl + 1)
-            w_lane[tl] <= ln_mode ? lk_idx[tl][1:0] : issue_k[1:0];
+    always @(posedge clk) if (ln_mode && lk_en)
+        for (tl = 0; tl < 4; tl = tl + 1) w_lane[tl] <= lk_idx[tl][1:0];
+    // W write. LayerNorm tables keep unrotated lanes at word {col[5:4], k/4}.
+    wire w_rot = !ln_mode && w_col[4];
+    wire [10:0] w_base = ln_mode ? {w_col[5:4], 9'b0} : {7'b0, w_col[7:4]} << kw_log;
     generate
     for (r = 0; r < ROWS; r = r + 1) begin : gen_x_bank
         wire [7:0] lane_data [0:3];
@@ -153,23 +179,32 @@ module npu_gemm (
             end
         end
     end
-    for (c = 0; c < COLS; c = c + 1) begin : gen_w_bank
+    // Read word per lane: lane (k + 2h) mod 4 holds byte k of the tile's
+    // columns with c[4] = h; the other two lanes are idle this cycle.
+    wire [10:0] lane_word [0:3];
+    for (l = 0; l < 4; l = l + 1) begin : gen_lane_word
+        localparam [1:0] LANE = l;
+        wire [1:0] d = LANE - issue_k[1:0];
+        assign lane_word[l] = (d[1] ? rd_base1 : rd_base0) | {2'b0, issue_k[10:2]};
+    end
+    for (c = 0; c < 16; c = c + 1) begin : gen_w_bank
         wire [7:0] lane_data [0:3];
-        assign w_read[c] = lane_data[w_lane[c[3:2]]];
-        wire [15:0] o = lk_idx[c[3:2]];
+        wire [1:0] lane_hi = read_lane + 2'd2;
+        assign w_read[c] = lane_data[ln_mode ? w_lane[c / 4] : read_lane];
+        assign w_read[c + 16] = lane_data[lane_hi];
+        wire [15:0] o = lk_idx[c / 4];
         wire w_en = ln_mode ? lk_en : issue;
-        wire [11:0] w_at = ln_mode ? {o[15:13], o[10:2]}
-                                   : {active_w_slot, active_group, issue_k[10:2]};
         for (l = 0; l < 4; l = l + 1) begin : gen_lane
             localparam [1:0] LANE = l;
             (* ram_style = "block" *) reg [7:0] mem [0:4095];
             reg [7:0] read_data;
-            wire [1:0] off = LANE - w_k[1:0];
+            wire [1:0] off = LANE - w_k[1:0] - {w_rot, 1'b0};
             wire [10:0] at = w_k + {9'b0, off};
+            wire [11:0] w_at = ln_mode ? {o[15:13], o[10:2]} : {active_w_slot, lane_word[l]};
             assign lane_data[l] = read_data;
             always @(posedge clk) begin
                 if (w_valid && w_ready && w_col[3:0] == c && {1'b0, off} < w_cnt)
-                    mem[{w_slot, w_col[5:4], at[10:2]}] <= w_data[8 * off +: 8];
+                    mem[{w_slot, w_base | {2'b0, at[10:2]}}] <= w_data[8 * off +: 8];
                 if (w_en) read_data <= mem[w_at];
             end
         end
@@ -195,75 +230,92 @@ module npu_gemm (
     assign lk_data2 = gen_lookup[2].data;
     assign lk_data3 = gen_lookup[3].data;
 
-    // Operand validity travels with each centered operand. Skew makes X[r,k]
-    // and W[c,k] arrive at PE(r,c) together, without feeding padded K bytes.
-    // Each path word is {valid, signed 9-bit operand}.
-    wire [9:0] x_path [0:ROWS-1][0:COLS];
-    wire [9:0] w_path [0:ROWS][0:COLS-1];
+    // Skew makes X[r,k] and W[c,k] arrive at PE(r,c) together. Rows beyond M,
+    // columns beyond N and idle cycles carry 0, so a PE may keep adding.
+    // The X path also carries the first/last flags of a tile's K run:
+    // {first, last, signed 9-bit operand}.
+    wire [10:0] x_path [0:ROWS-1][0:COLS];
+    wire [8:0] w_path [0:ROWS][0:COLS-1];
     wire signed [31:0] sums [0:ROWS-1][0:COLS-1];
 
     generate
     for (r = 0; r < ROWS; r = r + 1) begin : gen_x_skew
-        reg [9:0] delay_line [0:r];
+        reg [10:0] delay_line [0:r];
         integer step;
         always @(posedge clk) begin
-            delay_line[0] <= {bram_valid && active_m > r,
-                              $signed({x_read[r][7], x_read[r]}) + x_offset};
+            delay_line[0] <= {bram_first, bram_last,
+                              bram_valid && active_m > r ?
+                                  $signed({x_read[r][7], x_read[r]}) + x_offset : 9'sd0};
             for (step = 1; step <= r; step = step + 1)
                 delay_line[step] <= delay_line[step-1];
         end
         assign x_path[r][0] = delay_line[r];
     end
     for (c = 0; c < COLS; c = c + 1) begin : gen_w_skew
-        reg [9:0] delay_line [0:c];
+        reg [8:0] delay_line [0:c];
         integer step;
         always @(posedge clk) begin
-            delay_line[0] <= {bram_valid && active_n > c,
-                              $signed({w_read[c][7], w_read[c]}) + w_offset};
+            delay_line[0] <= bram_valid && active_n > c ?
+                                 $signed({w_read[c][7], w_read[c]}) + w_offset : 9'sd0;
             for (step = 1; step <= c; step = step + 1)
                 delay_line[step] <= delay_line[step-1];
         end
         assign w_path[0][c] = delay_line[c];
     end
+    // One DSP48 per PE: operand registers, product register and an
+    // accumulator that restarts on the first K element of a tile (P = M
+    // instead of P + M). After the last K element the accumulator is copied
+    // to the PE's result register (sum).
     for (r = 0; r < ROWS; r = r + 1) begin : gen_pe_row
         for (c = 0; c < COLS; c = c + 1) begin : gen_pe_col
             // Keep the operand forwarding in fabric flip-flops. Absorbed into
             // DSP48 A/B registers they form ACOUT/BCOUT->ACIN/BCIN cascades
             // with ~0.5 ns of delay, which fail hold (-0.007 ns) against the
             // template's duplicate CLK100MHZ definition (.xdc may not change).
-            (* keep = "true" *) reg [9:0] x_forward, w_forward;
+            (* keep = "true" *) reg [10:0] x_forward;
+            (* keep = "true" *) reg [8:0] w_forward;
+            reg signed [8:0] a, b;
+            (* use_dsp = "yes" *) reg signed [17:0] m;
+            (* use_dsp = "yes" *) reg signed [31:0] p;
+            reg first_a, last_a, first_m, last_m, last_p;
             reg signed [31:0] sum;
-            (* use_dsp = "yes" *) reg signed [17:0] product;
-            reg product_valid;
+            wire signed [31:0] m_wide = {{14{m[17]}}, m};   // sign-extended product
             assign x_path[r][c+1] = x_forward;
             assign w_path[r+1][c] = w_forward;
             assign sums[r][c] = sum;
             always @(posedge clk) begin
                 x_forward <= x_path[r][c];
                 w_forward <= w_path[r][c];
-                product <= $signed(x_path[r][c][8:0]) * $signed(w_path[r][c][8:0]);
-                product_valid <= x_path[r][c][9] && w_path[r][c][9];
-                if (accept_tile)
-                    sum <= 0;
-                else if (product_valid && (state == FEED || state == FLUSH))
-                    sum <= sum + {{14{product[17]}}, product};
+                a <= x_path[r][c][8:0];
+                b <= w_path[r][c];
+                {first_a, last_a} <= x_path[r][c][10:9];
+                m <= a * b;
+                {first_m, last_m} <= {first_a, last_a};
+                p <= (first_m ? 32'sd0 : p) + m_wide;
+                last_p <= last_m;
+                if (last_p) sum <= p;
             end
         end
     end
     endgenerate
 
-    reg [95:0] q_mem [0:127];
+    reg [95:0] q_mem [0:511];
     reg signed [31:0] bias_read, mult_read, shift_read;
     reg [STAGES-1:0] y_valid, y_last;
     reg [2:0] y_row [0:STAGES-1];
-    reg [3:0] y_col [0:STAGES-1];
+    reg [4:0] y_col [0:STAGES-1];
     reg signed [31:0] raw [0:STAGES-1];
     reg signed [31:0] biased [1:STAGES-1];
 
     wire advance = !result_valid || result_ready;
     wire select_result = o_active;          // never in ext_mode
-    wire last_result = {1'b0, o_row} + 4'd1 == o_m &&
-                       {1'b0, o_col} + 5'd1 == o_n;
+    wire last_result = {1'b0, o_row} + 4'd1 == {1'b0, o_m} &&
+                       {1'b0, o_col} + 6'd1 == o_n;
+    wire [7:0] q_index = o_shared ? 8'b0 : o_swap ? {5'b0, o_row} : {o_group, o_col};
+    reg signed [31:0] mult_bias, mult_shift, mult_left, mult_ready;
+    reg [4:0] right_left, right_mul, right_high;
+    reg signed [63:0] product_q;
+    reg signed [31:0] high, shifted, with_offset;
     assign ext_ready = advance;
     assign result_value = with_offset;
     reg signed [31:0] ext_b_q;
@@ -272,18 +324,13 @@ module npu_gemm (
         ext_b_q <= ext_b;
         ext_shift_q <= ext_shift;
     end
-    wire [5:0] q_index = o_shared ? 6'b0 : {o_group, o_col};
 
     always @(posedge clk) begin
         if (q_valid && q_ready) q_mem[{q_slot, q_col}] <= {q_bias, q_mult, q_shift};
         if (advance && select_result)
-            {bias_read, mult_read, shift_read} <= q_mem[{o_w_slot, q_index}];
+            {bias_read, mult_read, shift_read} <= q_mem[{o_q_slot, q_index}];
     end
 
-    reg signed [31:0] mult_bias, mult_shift, mult_left, mult_ready;
-    reg [4:0] right_left, right_mul, right_high;
-    reg signed [63:0] product_q;
-    reg signed [31:0] high, shifted, with_offset;
     wire signed [63:0] nudged = product_q + 64'sd1073741824;
     wire [31:0] mask = (32'd1 << right_high) - 32'd1;
     wire [31:0] remainder = $unsigned(high) & mask;
@@ -293,10 +340,10 @@ module npu_gemm (
 
     // All epilogue stages stall together so data, coordinates and final
     // completion stay aligned through arbitrary downstream backpressure.
-    integer stage, rr, cc;
+    integer stage;
     always @(posedge clk) begin
         if (advance) begin
-            raw[0] <= ext_mode ? ext_a : hold[o_row][o_col];
+            raw[0] <= ext_mode ? ext_a : sums[o_row][o_col];
             biased[1] <= raw[0] + (ext_mode ? 32'sd0 : bias_read);
             mult_bias <= ext_mode ? ext_b_q : mult_read;
             mult_shift <= ext_mode ? -$signed({27'b0, ext_shift_q}) : shift_read;
@@ -336,12 +383,17 @@ module npu_gemm (
         if (!rst_n) begin
             state <= IDLE;
             bram_valid <= 0;
+            bram_first <= 0;
+            bram_last <= 0;
             y_valid <= 0;
             y_last <= 0;
             tile_done <= 0;
+            cap_pending <= 0;
             o_active <= 0;
         end else begin
             bram_valid <= issue;
+            bram_first <= issue && issue_k == 0;
+            bram_last <= issue && last_k;
             tile_done <= 0;
             if (ext_mode) begin
                 o_zero_point <= -32'sd128;
@@ -355,19 +407,47 @@ module npu_gemm (
             if (result_valid && result_ready && y_last[STAGES-1]) tile_done <= 1;
             if (advance && select_result) begin
                 if (last_result) o_active <= 0;
-                else if ({1'b0, o_col} + 5'd1 == o_n) begin
+                else if (o_swap) begin                  // column by column
+                    if ({1'b0, o_row} + 4'd1 == {1'b0, o_m}) begin
+                        o_row <= 0;
+                        o_col <= o_col + 1'b1;
+                    end else o_row <= o_row + 1'b1;
+                end else if ({1'b0, o_col} + 6'd1 == o_n) begin
                     o_col <= 0;
                     o_row <= o_row + 1'b1;
                 end else o_col <= o_col + 1'b1;
+            end
+            // Every PE has its sum: start the readout.
+            if (cap_pending) begin
+                if (drain_left != 0) drain_left <= drain_left - 1'b1;
+                else begin
+                    cap_pending <= 0;
+                    o_active <= 1;
+                    o_row <= 0;
+                    o_col <= 0;
+                    o_q_slot <= p_q_slot;
+                    o_swap <= p_swap;
+                    o_shared <= p_shared;
+                    o_group <= p_group;
+                    o_m <= p_m;
+                    o_n <= p_n;
+                    o_zero_point <= p_zero_point;
+                    o_min <= p_min;
+                    o_max <= p_max;
+                end
             end
             case (state)
                 IDLE: if (accept_tile) begin
                     active_x_slot <= tile_x_slot;
                     active_w_slot <= tile_w_slot;
+                    active_q_slot <= tile_q_slot;
+                    active_swap <= tile_swap;
                     active_group <= tile_group;
                     active_m <= tile_m;
                     active_n <= tile_n;
                     active_k <= tile_k;
+                    rd_base0 <= {7'b0, tile_group, 1'b0} << kw_log;
+                    rd_base1 <= {7'b0, tile_group, 1'b1} << kw_log;
                     shared_qparams <= tile_shared_qparams;
                     x_offset <= tile_x_offset;
                     w_offset <= tile_w_offset;
@@ -377,31 +457,21 @@ module npu_gemm (
                     issue_k <= 0;
                     state <= FEED;
                 end
-                FEED: if (issue_k + 12'd1 == active_k) begin
-                    drain_left <= DRAIN[DRAIN_WIDTH-1:0];
-                    state <= FLUSH;
-                end else begin
-                    issue_k <= issue_k + 12'd1;
-                end
-                FLUSH: if (drain_left == 1) state <= COPY;
-                    else drain_left <= drain_left - 1'b1;
-                // Sums are final (no updates outside FEED/FLUSH).
-                COPY: if (!o_active) begin
-                    for (rr = 0; rr < ROWS; rr = rr + 1)
-                        for (cc = 0; cc < COLS; cc = cc + 1)
-                            hold[rr][cc] <= sums[rr][cc];
-                    o_active <= 1;
-                    o_row <= 0;
-                    o_col <= 0;
-                    o_w_slot <= active_w_slot;
-                    o_shared <= shared_qparams;
-                    o_group <= active_group;
-                    o_m <= active_m;
-                    o_n <= active_n;
-                    o_zero_point <= zero_point;
-                    o_min <= clamp_min;
-                    o_max <= clamp_max;
-                    state <= IDLE;
+                FEED: if (issue) begin
+                    if (last_k) begin
+                        cap_pending <= 1;
+                        drain_left <= DRAIN[DRAIN_WIDTH-1:0];
+                        p_q_slot <= active_q_slot;
+                        p_swap <= active_swap;
+                        p_shared <= shared_qparams;
+                        p_group <= active_group;
+                        p_m <= active_m;
+                        p_n <= active_n;
+                        p_zero_point <= zero_point;
+                        p_min <= clamp_min;
+                        p_max <= clamp_max;
+                        state <= IDLE;
+                    end else issue_k <= issue_k + 12'd1;
                 end
                 default: state <= IDLE;
             endcase

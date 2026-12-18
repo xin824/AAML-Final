@@ -25,7 +25,7 @@
 namespace {
 
 constexpr uint32_t kDdr = 0x60000000;
-constexpr uint32_t kDdrSize = 0x100000;
+constexpr uint32_t kDdrSize = 0x400000;
 constexpr uint32_t kDesc = kDdr + 0x104;
 constexpr uint32_t kLine = 32;
 
@@ -888,6 +888,51 @@ int main(int argc, char** argv) {
     l.x_stride = 128;
     l.x_batch = 128 * 125;
     Run(sim, pv, l, "pv, 8 heads, P row stride 128");
+  }
+  {
+    // X-stationary FC (M >= 32): the activations sit in the W buffer, the
+    // weight rows stream in stripes of 7 features. Edge shapes: M at the
+    // threshold, one row more, M > 64 with K = 2048 (activations in both W
+    // slots), N = 125 (last stripe of 6), unaligned rows and odd strides.
+    struct Cut { const char* from; int m, n, k; };
+    for (const Cut cut : {Cut{"fc_projection", 32, 64, 512}, Cut{"fc_projection", 33, 125, 512},
+                          Cut{"ffn2", 100, 64, 2048}, Cut{"qk", 40, 125, 64}}) {
+      auto f = get(cut.from);
+      f.name = std::string("x-stationary ") + cut.from + " " + std::to_string(cut.m) + "x" +
+               std::to_string(cut.n) + "x" + std::to_string(cut.k);
+      f.fc = true;                                   // per-column Qparams
+      f.x_offset = f.w_offset = 0;                   // as for every FC
+      f.m = cut.m;
+      f.n = cut.n;
+      f.k = cut.k;
+      f.x.resize(f.m * f.k);
+      f.w.resize(f.n * f.k);
+      f.original_bias.resize(f.n);
+      Layout l;
+      l.x = kDdr + 0x1003;
+      l.w = kDdr + 0x100001;
+      l.q = kDdr + 0x300004;
+      l.y = kDdr + 0x310005;
+      l.x_stride = f.k + 3;
+      l.w_stride = f.k + 5;
+      l.y_stride = f.n + 7;
+      Run(sim, f, l, f.name);
+    }
+  }
+  {
+    // BERT-Medium's FC shapes at full size (cycles are the job's latency).
+    for (const auto* f : {&get("fc_projection"), &get("ffn1"), &get("ffn2")}) {
+      Layout l;
+      l.x = kDdr + 0x1001;
+      l.w = kDdr + 0x100004;
+      l.q = kDdr + 0x300000;
+      l.y = kDdr + 0x310003;
+      l.x_stride = f->k;
+      l.w_stride = f->k;
+      l.y_stride = f->n;
+      Run(sim, *f, l, f->name + " " + std::to_string(f->m) + "x" + std::to_string(f->n) +
+                          "x" + std::to_string(f->k));
+    }
   }
   Run(sim, single_pv, DefaultLayout(single_pv, true, 8),
       "pv_one_row, 8 heads, X batch stride 0");

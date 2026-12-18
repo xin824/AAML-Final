@@ -93,6 +93,26 @@ module npu_dispatch (
     wire [31:0] w_rows = transposed_w ? k : n;
     wire [31:0] w_row_bytes = transposed_w ? n : k;
     wire [31:0] q_bytes = per_column_q ? 32'd12 * n : 32'd12;
+    // W slab width S: a W slot keeps 2048 words per lane, so it holds
+    // 16 * 2048 / 2^kw_log columns of 4 * 2^kw_log >= K bytes; at most 256
+    // (Qparams memory): 256 columns for K <= 512, 64 for K = 2048.
+    wire [3:0] kw_log = k <= 64 ? 4'd4 : k <= 128 ? 4'd5 : k <= 256 ? 4'd6 :
+                        k <= 512 ? 4'd7 : k <= 1024 ? 4'd8 : 4'd9;
+    wire [3:0] slab_log = kw_log <= 4'd7 ? 4'd8 : kw_log == 4'd8 ? 4'd7 : 4'd6;
+    wire [8:0] slab_cols = 9'd1 << slab_log;
+    // M stripes of 7 rows (the PE array's height).
+    wire [31:0] x_stride7 = (x_stride << 3) - x_stride;
+    wire [31:0] y_stride7 = (y_stride << 3) - y_stride;
+    wire [31:0] w_stride7 = (w_stride << 3) - w_stride;
+    // X-stationary FC (M >= 32, one batch, per-column Qparams): the activations
+    // (M <= 125 rows of K bytes) are loaded once into the W buffer, as its
+    // columns, and the weight rows stream through the X slots in stripes of 7
+    // output features, each followed by its 7 Qparams records. A result row is
+    // then a feature and a column a token; the engine reads results column by
+    // column, so a token's features leave as one segment. Every byte of X and
+    // W is read once (W-stationary reads X once per W slab).
+    wire xs = !ln_mode && !sm_mode && per_column_q && !transposed_w && batches == 1 &&
+              m >= 32;
     // LAYERNORM job: X/other/Y rows of n bytes, strides 10..12 (other stride 0
     // = one row for all), small tables at desc[5], big tables 13..19.
     wire ln_mode = desc[1][2];
@@ -275,20 +295,21 @@ module npu_dispatch (
     reg [31:0] w_batch, x_batch;
     reg [11:0] w_slab, w_row, x_slab, x_stripe, x_row;
     reg [31:0] w_wb, w_slab_ptr, w_row_ptr, w_q_ptr;
-    reg [31:0] x_xb, x_stripe_ptr, x_row_ptr;
+    reg [31:0] x_xb, x_stripe_ptr, x_row_ptr, x_q_ptr;
+    reg x_qnext;                   // X-stationary: the stripe's Qparams are next
     reg [31:0] g_wseq, g_xseq;     // W slabs / X stripes issued so far.
     reg [31:0] w_loaded, x_loaded; // Fully written into a slot by the sink.
     reg [31:0] w_consumed, x_consumed;
 
     wire [31:0] w_slab_left = n - {20'b0, w_slab};
-    wire [6:0] w_slab_n = w_slab_left > 64 ? 7'd64 : w_slab_left[6:0];
-    wire [31:0] slab_step = transposed_w ? 32'd64 : w_stride << 6;
-    wire [11:0] w_slab_rows = transposed_w ? k[11:0] : {5'b0, w_slab_n};
+    wire [8:0] w_slab_n = w_slab_left > {23'b0, slab_cols} ? slab_cols : w_slab_left[8:0];
+    wire [31:0] slab_step = transposed_w ? {23'b0, slab_cols} : w_stride << slab_log;
+    wire [11:0] w_slab_rows = xs ? m[11:0] : transposed_w ? k[11:0] : {3'b0, w_slab_n};
     wire w_last_row = w_row + 12'd1 == w_slab_rows;
     wire [31:0] x_slab_left = n - {20'b0, x_slab};
-    wire [31:0] x_stripe_left = m - {20'b0, x_stripe};
-    wire [3:0] x_tile_m = x_stripe_left > 8 ? 4'd8 : x_stripe_left[3:0];
-    wire x_last_row = x_row + 12'd1 == {8'b0, x_tile_m};
+    wire [31:0] x_stripe_left = (xs ? n : m) - {20'b0, x_stripe};
+    wire [2:0] x_tile_m = x_stripe_left > 7 ? 3'd7 : x_stripe_left[2:0];
+    wire x_last_row = x_row + 12'd1 == {9'b0, x_tile_m};
     wire w_slot_free = g_wseq - w_consumed < 2;
     wire x_slot_free = g_xseq - x_consumed < 2;
 
@@ -303,7 +324,7 @@ module npu_dispatch (
     reg [3:0] tag_count;
 
     wire w_can = w_phase == WP_W ? (w_row != 0 || w_slot_free) : w_phase == WP_Q;
-    wire x_can = x_run && (x_row != 0 || x_slot_free);
+    wire x_can = x_run && (x_row != 0 || x_qnext || x_slot_free);
     wire w_urgent = g_wseq == c_wseq;       // nothing issued for the next tile
     wire pick_w = w_can && (w_urgent || !x_can);
     wire g_valid = run && (w_can || x_can) && tag_count != 8;
@@ -312,11 +333,14 @@ module npu_dispatch (
     reg [1:0] g_tag_type;
     reg g_tag_slot, g_tag_last;
     reg [11:0] g_tag_row;
+    // X-stationary: activation row r is W-buffer column r, slot r / S.
+    wire [11:0] xs_w_slot = w_row >> slab_log;
+    wire [11:0] xs_w_col = w_row & {3'b0, slab_cols - 9'd1};
     always @* begin
         g_tag_type = TAG_W;
-        g_tag_slot = g_wseq[0];
-        g_tag_last = 1'b0;
-        g_tag_row = w_row;
+        g_tag_slot = xs ? xs_w_slot[0] : g_wseq[0];
+        g_tag_last = xs && w_last_row;
+        g_tag_row = xs ? xs_w_col : w_row;
         rd_cmd_valid = 1'b0;
         rd_cmd_addr = w_row_ptr;
         rd_cmd_len = k[15:0];
@@ -334,21 +358,29 @@ module npu_dispatch (
             end else if (sm_run) begin
                 rd_cmd_addr = sm_cmd_addr;
                 rd_cmd_len = sm_cmd_len;
+            end else if (!pick_w && x_qnext) begin
+                g_tag_type = TAG_Q;
+                g_tag_slot = g_xseq[0];
+                g_tag_last = 1'b1;
+                g_tag_row = 0;
+                rd_cmd_addr = x_q_ptr;
+                rd_cmd_len = {10'b0, x_tile_m, 3'b0} + {11'b0, x_tile_m, 2'b0};
+                rd_cmd_word = 1'b1;
             end else if (!pick_w) begin
                 g_tag_type = TAG_X;
                 g_tag_slot = g_xseq[0];
-                g_tag_last = x_last_row;
+                g_tag_last = !xs && x_last_row;
                 g_tag_row = x_row;
                 rd_cmd_addr = x_row_ptr;
             end else if (w_phase == WP_Q) begin
                 g_tag_type = TAG_Q;
                 g_tag_last = 1'b1;
                 rd_cmd_addr = per_column_q ? w_q_ptr : desc[5];
-                rd_cmd_len = per_column_q ? {6'b0, w_slab_n, 3'b0} + {7'b0, w_slab_n, 2'b0}
+                rd_cmd_len = per_column_q ? {4'b0, w_slab_n, 3'b0} + {5'b0, w_slab_n, 2'b0}
                                           : 16'd12;
                 rd_cmd_word = 1'b1;
             end else begin
-                rd_cmd_len = transposed_w ? {9'b0, w_slab_n} : k[15:0];
+                rd_cmd_len = transposed_w ? {7'b0, w_slab_n} : k[15:0];
             end
         end
     end
@@ -360,7 +392,7 @@ module npu_dispatch (
     wire        s_last = tag_last[tag_rd];
     reg [11:0] s_idx;       // Byte index inside the current span.
     reg [1:0] q_word;
-    reg [5:0] q_col;
+    reg [7:0] q_col;
     reg [31:0] q_bias, q_mult;
     wire q_good = $signed(rd_word) >= -31 && $signed(rd_word) <= 30 && !q_mult[31];
     wire x_ready, w_ready, q_ready;
@@ -393,8 +425,8 @@ module npu_dispatch (
     reg [1:0] c_state;
     reg [31:0] c_batch;
     reg [11:0] c_slab, c_stripe;
-    reg [1:0] c_group;
-    reg [31:0] c_yb, c_ystripe_ptr;
+    reg [2:0] c_group;
+    reg [31:0] c_yb, c_ystripe_ptr, c_ygroup_ptr;
     reg [31:0] c_xseq, c_wseq;    // X stripe / W slab the next tile reads
     reg x_rel_pending;            // last tile of an X stripe is in the engine
     reg [127:0] row_bytes;
@@ -403,49 +435,61 @@ module npu_dispatch (
     // the last tile of a W slab (whose slot, with its Qparams, is freed when
     // the tile's results are done).
     reg [31:0] ctx_ptr [0:3];
-    reg [4:0]  ctx_n [0:3];
+    reg [5:0]  ctx_n [0:3];
     reg        ctx_wrel [0:3];
     reg [1:0] ctx_rd, ctx_wr;
     reg [2:0] ctx_count;
 
     wire [31:0] c_slab_left = n - {20'b0, c_slab};
-    wire [31:0] c_stripe_left = m - {20'b0, c_stripe};
-    wire [6:0] c_slab_n = c_slab_left > 64 ? 7'd64 : c_slab_left[6:0];
-    wire [3:0] c_tile_m = c_stripe_left > 8 ? 4'd8 : c_stripe_left[3:0];
-    wire [6:0] c_group_left = c_slab_n - {1'b0, c_group, 4'b0};
-    wire [4:0] c_tile_n = c_group_left > 16 ? 5'd16 : c_group_left[4:0];
+    wire [31:0] c_stripe_left = (xs ? n : m) - {20'b0, c_stripe};
+    wire [8:0] c_slab_n = c_slab_left > {23'b0, slab_cols} ? slab_cols : c_slab_left[8:0];
+    wire [2:0] c_tile_m = c_stripe_left > 7 ? 3'd7 : c_stripe_left[2:0];
+    wire [31:0] c_xs_left = m - {24'b0, c_group, 5'b0};        // tokens left
+    wire [8:0] c_group_left = xs ? c_xs_left[8:0] : c_slab_n - {1'b0, c_group, 5'b0};
+    // X-stationary: token group g is W-buffer column 32g of slot 32g / S.
+    wire [7:0] xs_col = {c_group, 5'b0};
+    wire [7:0] xs_slot = xs_col >> slab_log;
+    wire [7:0] xs_group = (xs_col & (slab_cols[7:0] - 8'd1)) >> 5;
+    wire [5:0] c_tile_n = c_group_left > 32 ? 6'd32 : c_group_left[5:0];
 
     wire tile_ready, tile_done, result_valid;
     wire [2:0] result_row;
-    wire [3:0] result_col;
+    wire [4:0] result_col;
     wire [7:0] result_data;
-    wire [4:0] r_tile_n = ctx_n[ctx_rd];
-    wire row_end = {1'b0, result_col} + 5'd1 == r_tile_n;
-    wire result_ready = ctx_count != 0 && (abort || !(seg_pending && row_end));
+    // A tile row of up to 32 results leaves as two segments of up to 16 bytes
+    // (X-stationary: a token's features, column by column).
+    wire [4:0] r_byte = xs ? {2'b0, result_row} : result_col;
+    wire [5:0] r_tile_n = ctx_n[ctx_rd];
+    wire row_end = {1'b0, r_byte} + 6'd1 == r_tile_n;
+    wire half_end = row_end || r_byte[3:0] == 4'd15;
+    wire result_ready = ctx_count != 0 && (abort || !(seg_pending && half_end));
     wire result_fire = result_valid && result_ready;
     wire tile_valid = c_state == C_TILE && !abort && ctx_count != 4;
     wire tile_fire = tile_valid && tile_ready;
-    wire c_last_group = c_group_left <= 16;
-    wire c_last_stripe = c_stripe_left <= 8;
+    wire c_last_group = c_group_left <= 32;
+    wire c_last_stripe = c_stripe_left <= 7;
     wire inputs_loaded = x_loaded != c_xseq && w_loaded != c_wseq;
 
     npu_gemm engine (
-        .clk(clk), .rst_n(rst_n),
+        .clk(clk), .rst_n(rst_n), .kw_log(kw_log),
         .x_valid(s_fire && s_type == TAG_X), .x_slot(s_slot),
         .x_row(s_row[2:0]), .x_k(s_idx[10:0]), .x_data(rd_pack), .x_cnt(rd_cnt),
         .x_ready(x_ready),
         .w_valid(ln_run ? ln_tw_valid : s_fire && s_type == TAG_W),
         .w_slot(ln_run ? ln_tw_slot : s_slot),
-        .w_col(ln_run ? ln_tw_col : transposed_w ? s_idx[5:0] : s_row[5:0]),
+        .w_col(ln_run ? {2'b0, ln_tw_col} : transposed_w ? s_idx[7:0] : s_row[7:0]),
         .w_k(ln_run ? ln_tw_k : transposed_w ? s_row[10:0] : s_idx[10:0]),
         .w_data(rd_pack), .w_cnt(rd_cnt), .w_ready(w_ready),
         .q_valid(sink_on && s_type == TAG_Q && rd_out_valid && q_word == 2 && q_good),
         .q_slot(s_slot), .q_col(q_col), .q_bias(q_bias), .q_mult(q_mult),
         .q_shift(rd_word), .q_ready(q_ready),
-        .tile_valid(tile_valid), .tile_x_slot(c_xseq[0]), .tile_w_slot(c_wseq[0]),
-        .tile_group(c_group), .tile_m(c_tile_m), .tile_n(c_tile_n), .tile_k(k[11:0]),
+        .tile_valid(tile_valid), .tile_x_slot(c_xseq[0]),
+        .tile_w_slot(xs ? xs_slot[0] : c_wseq[0]), .tile_q_slot(xs ? c_xseq[0] : c_wseq[0]),
+        .tile_swap(xs), .tile_group(xs ? xs_group[2:0] : c_group),
+        .tile_m(c_tile_m), .tile_n(c_tile_n), .tile_k(k[11:0]),
         .tile_shared_qparams(!per_column_q),
-        .tile_x_offset(desc[16][8:0]), .tile_w_offset(desc[17][8:0]),
+        .tile_x_offset(xs ? desc[17][8:0] : desc[16][8:0]),
+        .tile_w_offset(xs ? desc[16][8:0] : desc[17][8:0]),
         .tile_zero_point(desc[18]), .tile_min(desc[19]), .tile_max(desc[20]),
         .tile_ready(tile_ready), .tile_done(tile_done),
         .result_valid(result_valid), .result_ready(sm_run ? sm_rq_take : result_ready),
@@ -500,7 +544,7 @@ module npu_dispatch (
     reg [127:0] row_next;
     always @* begin
         row_next = row_bytes;
-        row_next[8 * result_col +: 8] = result_data;
+        row_next[8 * r_byte[3:0] +: 8] = result_data;
     end
 
     // ------------------------------------------------------------ control
@@ -559,19 +603,32 @@ module npu_dispatch (
             tag_count <= tag_count + {3'b0, g_fire} - {3'b0, s_fire && rd_out_last};
 
             // ---------------- generator
-            if (g_fire && !pick_w) begin
+            if (g_fire && !pick_w && x_qnext) begin
+                // X-stationary: a stripe of weight rows and its Qparams issued.
+                x_qnext <= 0;
+                g_xseq <= g_xseq + 1;
+                if (x_stripe_left > 7) begin
+                    x_stripe <= x_stripe + 12'd7;
+                    x_stripe_ptr <= x_stripe_ptr + w_stride7;
+                    x_row_ptr <= x_stripe_ptr + w_stride7;
+                    x_q_ptr <= x_q_ptr + 32'd84;
+                end else x_run <= 0;
+            end else if (g_fire && !pick_w) begin
                 if (!x_last_row) begin
                     x_row <= x_row + 12'd1;
-                    x_row_ptr <= x_row_ptr + x_stride;
+                    x_row_ptr <= x_row_ptr + (xs ? w_stride : x_stride);
+                end else if (xs) begin
+                    x_row <= 0;
+                    x_qnext <= 1;
                 end else begin
                     x_row <= 0;
                     g_xseq <= g_xseq + 1;
-                    if (x_stripe_left > 8) begin
-                        x_stripe <= x_stripe + 12'd8;
-                        x_stripe_ptr <= x_stripe_ptr + (x_stride << 3);
-                        x_row_ptr <= x_stripe_ptr + (x_stride << 3);
-                    end else if (x_slab_left > 64) begin
-                        x_slab <= x_slab + 12'd64;
+                    if (x_stripe_left > 7) begin
+                        x_stripe <= x_stripe + 12'd7;
+                        x_stripe_ptr <= x_stripe_ptr + x_stride7;
+                        x_row_ptr <= x_stripe_ptr + x_stride7;
+                    end else if (x_slab_left > {23'b0, slab_cols}) begin
+                        x_slab <= x_slab + {3'b0, slab_cols};
                         x_stripe <= 0;
                         x_stripe_ptr <= x_xb;
                         x_row_ptr <= x_xb;
@@ -588,18 +645,20 @@ module npu_dispatch (
             if (g_fire && pick_w) case (w_phase)
                 WP_W: if (w_last_row) begin
                     w_row <= 0;
-                    w_phase <= WP_Q;
+                    // X-stationary: the activations are all in; no Qparams.
+                    w_phase <= xs ? WP_DONE : WP_Q;
+                    if (xs) g_wseq <= g_wseq + 1;
                 end else begin
                     w_row <= w_row + 12'd1;
-                    w_row_ptr <= w_row_ptr + w_stride;
+                    w_row_ptr <= w_row_ptr + (xs ? x_stride : w_stride);
                 end
                 WP_Q: begin
                     g_wseq <= g_wseq + 1;
-                    if (w_slab_left > 64) begin
-                        w_slab <= w_slab + 12'd64;
+                    if (w_slab_left > {23'b0, slab_cols}) begin
+                        w_slab <= w_slab + {3'b0, slab_cols};
                         w_slab_ptr <= w_slab_ptr + slab_step;
                         w_row_ptr <= w_slab_ptr + slab_step;
-                        w_q_ptr <= w_q_ptr + 32'd768;
+                        w_q_ptr <= w_q_ptr + {20'b0, slab_cols, 3'b0} + {21'b0, slab_cols, 2'b0};
                         w_phase <= WP_W;
                     end else if (w_batch + 1 != batches) begin
                         w_batch <= w_batch + 1;
@@ -621,34 +680,40 @@ module npu_dispatch (
                     case (q_word)
                         2'd0: begin q_bias <= rd_word; q_word <= 2'd1; end
                         2'd1: begin q_mult <= rd_word; q_word <= 2'd2; end
-                        default: begin q_word <= 2'd0; q_col <= q_col + 6'd1; end
+                        default: begin q_word <= 2'd0; q_col <= q_col + 8'd1; end
                     endcase
                 end
                 if (rd_out_last) begin
                     q_col <= 0;
-                    if (s_last && s_type == TAG_Q) w_loaded <= w_loaded + 1;
-                    if (s_last && s_type == TAG_X) x_loaded <= x_loaded + 1;
+                    // W slab: its Qparams end it (X-stationary: the last
+                    // activation row). X stripe: its last row (X-stationary:
+                    // its Qparams).
+                    if (s_last && (xs ? s_type == TAG_W : s_type == TAG_Q))
+                        w_loaded <= w_loaded + 1;
+                    if (s_last && (xs ? s_type == TAG_Q : s_type == TAG_X))
+                        x_loaded <= x_loaded + 1;
                 end
             end
 
             // ---------------- compute + Y row assembly
             if (result_fire && !abort) begin
                 row_bytes <= row_next;
-                if (row_end) begin
+                if (half_end) begin
                     seg_pending <= 1;
-                    seg_addr <= ctx_ptr[ctx_rd];
-                    seg_len <= r_tile_n;
+                    seg_addr <= ctx_ptr[ctx_rd] + {27'b0, r_byte[4], 4'b0};
+                    seg_len <= {1'b0, r_byte[3:0]} + 5'd1;
                     seg_data <= row_next;
-                    ctx_ptr[ctx_rd] <= ctx_ptr[ctx_rd] + y_stride;
+                    if (row_end) ctx_ptr[ctx_rd] <= ctx_ptr[ctx_rd] + y_stride;
                 end
             end
             if (seg_pending && seg_ready) seg_pending <= 0;
             if (abort) seg_pending <= 0; // Not yet handed to the writer.
 
             if (tile_fire) begin
-                ctx_ptr[ctx_wr] <= c_ystripe_ptr + {20'b0, c_slab} + {26'b0, c_group, 4'b0};
-                ctx_n[ctx_wr] <= c_tile_n;
-                ctx_wrel[ctx_wr] <= c_last_group && c_last_stripe;
+                ctx_ptr[ctx_wr] <= xs ? c_ygroup_ptr
+                                      : c_ystripe_ptr + {20'b0, c_slab} + {24'b0, c_group, 5'b0};
+                ctx_n[ctx_wr] <= xs ? {3'b0, c_tile_m} : c_tile_n;
+                ctx_wrel[ctx_wr] <= !xs && c_last_group && c_last_stripe;
                 ctx_wr <= ctx_wr + 1'b1;
             end
             if (tile_done) begin
@@ -669,19 +734,30 @@ module npu_dispatch (
                     else if (inputs_loaded) c_state <= C_TILE;
                 C_TILE: if (abort) c_state <= C_END;
                     else if (tile_fire) begin
-                        if (!c_last_group) c_group <= c_group + 2'd1;
-                        else begin
+                        if (!c_last_group) begin
+                            c_group <= c_group + 3'd1;
+                            c_ygroup_ptr <= c_ygroup_ptr + (y_stride << 5);
+                        end else if (xs) begin
+                            // X-stationary: next stripe of 7 output features.
+                            c_group <= 0;
+                            c_xseq <= c_xseq + 1;
+                            c_state <= C_WAIT;
+                            c_stripe <= c_stripe + 12'd7;
+                            c_ystripe_ptr <= c_ystripe_ptr + 32'd7;
+                            c_ygroup_ptr <= c_ystripe_ptr + 32'd7;
+                            if (c_last_stripe) c_state <= C_END;
+                        end else begin
                             c_group <= 0;
                             c_xseq <= c_xseq + 1;
                             c_state <= C_WAIT;
                             if (!c_last_stripe) begin
-                                c_stripe <= c_stripe + 12'd8;
-                                c_ystripe_ptr <= c_ystripe_ptr + (y_stride << 3);
+                                c_stripe <= c_stripe + 12'd7;
+                                c_ystripe_ptr <= c_ystripe_ptr + y_stride7;
                             end else begin
                                 c_wseq <= c_wseq + 1;
                                 c_stripe <= 0;
-                                if (c_slab_left > 64) begin
-                                    c_slab <= c_slab + 12'd64;
+                                if (c_slab_left > {23'b0, slab_cols}) begin
+                                    c_slab <= c_slab + {3'b0, slab_cols};
                                     c_ystripe_ptr <= c_yb;
                                 end else if (c_batch + 1 != batches) begin
                                     c_batch <= c_batch + 1;
@@ -782,11 +858,19 @@ module npu_dispatch (
                         ln_finished <= 1'b0;
                         w_phase <= ln_mode || sm_mode ? WP_DONE : WP_W;
                         w_batch <= 0; w_slab <= 0; w_row <= 0;
-                        w_wb <= desc[3]; w_slab_ptr <= desc[3]; w_row_ptr <= desc[3];
+                        // X-stationary: the W walker loads the activations
+                        // and the X walker the weight rows.
+                        w_wb <= xs ? desc[2] : desc[3];
+                        w_slab_ptr <= xs ? desc[2] : desc[3];
+                        w_row_ptr <= xs ? desc[2] : desc[3];
                         w_q_ptr <= desc[5];
                         x_run <= !ln_mode && !sm_mode;
                         x_batch <= 0; x_slab <= 0; x_stripe <= 0; x_row <= 0;
-                        x_xb <= desc[2]; x_stripe_ptr <= desc[2]; x_row_ptr <= desc[2];
+                        x_xb <= xs ? desc[3] : desc[2];
+                        x_stripe_ptr <= xs ? desc[3] : desc[2];
+                        x_row_ptr <= xs ? desc[3] : desc[2];
+                        x_q_ptr <= desc[5];
+                        x_qnext <= 0;
                         g_wseq <= 0; g_xseq <= 0;
                         w_loaded <= 0; x_loaded <= 0;
                         w_consumed <= 0; x_consumed <= 0;
@@ -795,7 +879,7 @@ module npu_dispatch (
                         s_idx <= 0; q_word <= 0; q_col <= 0;
                         c_state <= ln_mode || sm_mode ? C_DONE : C_WAIT;
                         c_batch <= 0; c_slab <= 0; c_stripe <= 0; c_group <= 0;
-                        c_yb <= desc[4]; c_ystripe_ptr <= desc[4];
+                        c_yb <= desc[4]; c_ystripe_ptr <= desc[4]; c_ygroup_ptr <= desc[4];
                         state <= T_RUN;
                     end
                 end

@@ -9,6 +9,17 @@
 
 namespace {
 
+// PE array 7 x 32. A W slot keeps 2048 words per lane: columns have
+// 2^kw_log >= K/4 words, so a slab has up to 16 * 2048 / 2^kw_log columns
+// (at most 256).
+constexpr int kRows = 7, kCols = 32;
+int KwLog(int k) {
+  int kw = 4;
+  while ((4 << kw) < k) ++kw;
+  return kw;
+}
+int SlabCols(int k) { return std::min(256, 16 * 2048 >> KwLog(k)); }
+
 class Bench {
  public:
   Vnpu_gemm dut;
@@ -32,7 +43,7 @@ class Bench {
 
   void Weights(const Fixture& f, const Expected& ref, int slot, int base) {
     dut.w_slot = dut.q_slot = slot;
-    for (int col = 0; col < std::min(64, f.n - base); ++col) {
+    for (int col = 0; col < std::min(SlabCols(f.k), f.n - base); ++col) {
       dut.w_col = dut.q_col = col;
       if (f.fc || col == 0) {
         const auto& q = ref.qparams[f.fc ? base + col : 0];
@@ -61,7 +72,7 @@ class Bench {
 
   void Activations(const Fixture& f, int slot, int base) {
     dut.x_slot = slot;
-    for (int row = 0; row < std::min(8, f.m - base); ++row) {
+    for (int row = 0; row < std::min(kRows, f.m - base); ++row) {
       dut.x_row = row;
       dut.x_valid = 1;
       dut.x_cnt = 1;
@@ -82,11 +93,13 @@ class Bench {
   void Tile(const Fixture& f, const Expected& ref, int xs, int ws,
             int row, int slab, int group,
             const std::function<void(int)>& drive_loader = {}) {
-    const int col = slab + group * 16;
-    const int m = std::min(8, f.m - row), n = std::min(16, f.n - col);
+    const int col = slab + group * kCols;
+    const int m = std::min(kRows, f.m - row), n = std::min(kCols, f.n - col);
     if (!dut.tile_ready) throw std::runtime_error("tile not ready");
     dut.tile_x_slot = xs;
     dut.tile_w_slot = ws;
+    dut.tile_q_slot = ws;
+    dut.tile_swap = 0;
     dut.tile_group = group;
     dut.tile_m = m;
     dut.tile_n = n;
@@ -104,7 +117,7 @@ class Bench {
     int stalls = 0;
     bool holding = false;
     std::array<int64_t, 5> held{};
-    for (int step = 0; step < f.k + 900; ++step) {
+    for (int step = 0; step < f.k + 1200; ++step) {
       // Hold even the first and last outputs of short tiles, then use a
       // changing pattern across the result stream.
       if (drive_loader) drive_loader(step);
@@ -176,11 +189,13 @@ int main(int argc, char** argv) {
   int ws = 0, xs = 0;
   for (const auto& f : fixtures) {
     const auto ref = Reference(f);
-    for (int slab = 0; slab < f.n; slab += 64, ws ^= 1) {
+    sim.dut.kw_log = KwLog(f.k);
+    const int slab_cols = SlabCols(f.k);
+    for (int slab = 0; slab < f.n; slab += slab_cols, ws ^= 1) {
       sim.Weights(f, ref, ws, slab);
-      for (int row = 0; row < f.m; row += 8, xs ^= 1) {
+      for (int row = 0; row < f.m; row += kRows, xs ^= 1) {
         sim.Activations(f, xs, row);
-        for (int group = 0; group < 4 && slab + group * 16 < f.n; ++group) {
+        for (int group = 0; group * kCols < slab_cols && slab + group * kCols < f.n; ++group) {
           sim.Tile(f, ref, xs, ws, row, slab, group);
         }
       }
@@ -193,6 +208,8 @@ int main(int argc, char** argv) {
   const auto& current = fixtures[0];  // FC in slot 0.
   const auto& next = fixtures[3];     // BMM in slot 1.
   const auto current_ref = Reference(current), next_ref = Reference(next);
+  // One W layout for both slots: the larger of the two column sizes.
+  sim.dut.kw_log = std::max(KwLog(current.k), KwLog(next.k));
   sim.Weights(current, current_ref, 0, 0);
   sim.Activations(current, 0, 0);
   sim.Tile(current, current_ref, 0, 0, 0, 0, 0, [&](int cycle) {
