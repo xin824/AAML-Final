@@ -70,9 +70,11 @@ module dcache_pro(
     input wm_success,
     input wm_complete 
 );  
-    // Geometry: 2 ways x 2^IDX_W sets x 32-byte lines. IDX_W = 11 gives
-    // 128 KiB (the original was 9: 32 KiB). A line address is {tag, index}.
-    localparam integer IDX_W = 11;
+    // Geometry: 2 ways x 2^IDX_W sets x 32-byte lines. IDX_W = 9 gives
+    // 32 KiB (the original size). 11 (128 KiB) measured no faster on the
+    // board and cost BRAM and timing, so it was taken back to 9 for 75 MHz.
+    // A line address is {tag, index}.
+    localparam integer IDX_W = 9;
     localparam integer TAG_W = 27 - IDX_W;
     
     // cpu valid

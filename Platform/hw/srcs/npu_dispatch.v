@@ -96,10 +96,14 @@ module npu_dispatch (
     // W slab width S: a W slot keeps 2048 words per lane, so it holds
     // 16 * 2048 / 2^kw_log columns of 4 * 2^kw_log >= K bytes; at most 256
     // (Qparams memory): 256 columns for K <= 512, 64 for K = 2048.
-    wire [3:0] kw_log = k <= 64 ? 4'd4 : k <= 128 ? 4'd5 : k <= 256 ? 4'd6 :
-                        k <= 512 ? 4'd7 : k <= 1024 ? 4'd8 : 4'd9;
-    wire [3:0] slab_log = kw_log <= 4'd7 ? 4'd8 : kw_log == 4'd8 ? 4'd7 : 4'd6;
-    wire [8:0] slab_cols = 9'd1 << slab_log;
+    // kw_log, slab_log, slab_cols, xs and sparse_x depend on descriptor
+    // fields only, so they are registered (timing): a job uses them from
+    // T_CHECK on, several cycles after those words were written.
+    wire [3:0] kw_log_c = k <= 64 ? 4'd4 : k <= 128 ? 4'd5 : k <= 256 ? 4'd6 :
+                          k <= 512 ? 4'd7 : k <= 1024 ? 4'd8 : 4'd9;
+    wire [3:0] slab_log_c = kw_log_c <= 4'd7 ? 4'd8 : kw_log_c == 4'd8 ? 4'd7 : 4'd6;
+    reg [3:0] kw_log, slab_log;
+    reg [8:0] slab_cols;
     // M stripes of 7 rows (the PE array's height).
     wire [31:0] x_stride7 = (x_stride << 3) - x_stride;
     wire [31:0] y_stride7 = (y_stride << 3) - y_stride;
@@ -111,12 +115,20 @@ module npu_dispatch (
     // then a feature and a column a token; the engine reads results column by
     // column, so a token's features leave as one segment. Every byte of X and
     // W is read once (W-stationary reads X once per W slab).
-    wire xs = !ln_mode && !sm_mode && per_column_q && !transposed_w && batches == 1 &&
-              m >= 32;
+    wire xs_c = !ln_mode && !sm_mode && per_column_q && !transposed_w && batches == 1 &&
+                m >= 32;
     // A centered activation is zero when its INT8 representation is -128.
     // The dense path still supports arbitrary alignments and offsets.
-    wire sparse_x = xs && k == 2048 && desc[16] == 128 && desc[17] == 0 &&
-                    desc[2][1:0] == 0 && x_stride[1:0] == 0;
+    wire sparse_x_c = xs_c && k == 2048 && desc[16] == 128 && desc[17] == 0 &&
+                      desc[2][1:0] == 0 && x_stride[1:0] == 0;
+    reg xs, sparse_x;
+    always @(posedge clk) begin
+        kw_log <= kw_log_c;
+        slab_log <= slab_log_c;
+        slab_cols <= 9'd1 << slab_log_c;
+        xs <= xs_c;
+        sparse_x <= sparse_x_c;
+    end
     // LAYERNORM job: X/other/Y rows of n bytes, strides 10..12 (other stride 0
     // = one row for all), small tables at desc[5], big tables 13..19.
     wire ln_mode = desc[1][2];

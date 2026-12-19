@@ -113,6 +113,8 @@ A 依[模板的 MultiplyByQuantizedMultiplier](./tflite-micro/tensorflow/lite/ke
 
 **LayerNorm 引擎（B，`npu_ln.v`）。** LAYERNORM 工作不用 PE，改把 4 張 64 KB 隨機查找表（殘差 ADD、SUB、`MUL(x, t127)`、最終 ADD）載入 GEMM 的 W 緩衝；每張表占 4 個 bank，因此每 cycle 每張表可查一次，彼此不衝突。每列依序：讀 X／other 查 ADD 表並加總 → 門檻二分搜尋得 mean → 讀該 mean 的 SQDIFF 列、每 cycle 4 個元素加總 → 二分搜尋得 variance 與 r → 讀該 r 的 `MUL(r, gamma)` 列 → 每 cycle 1 個元素查三張表輸出 Y。mean 與 r 和上一列相同時不重讀該列的表。GEMM 與 LayerNorm 共用讀寫 DMA，兩種工作不會同時執行。
 
+LayerNorm 引擎以列為單位分成三段管線，同時處理三列：載入端以 64-byte 為單位讀第 r+2 列的 X／other（最多 2 筆在途），第一段在資料到達時就查 ADD 表、加總並寫入 x；第二段對第 r+1 列做 mean 搜尋、讀 SQDIFF 列並加總、variance／r 搜尋、讀 `MUL(r, gamma)` 列；輸出段對第 r 列每 cycle 查三張表寫出 Y。a/b 列緩衝、t7／t9 列和 SQDIFF 標記各有兩組，x 有三組，各段只在交接時切換。第二段的表列讀取優先於載入端使用讀 DMA。查表次數和順序與原本相同，所以輸出逐 byte 相同；125×512 的工作從 291,282 降到 159,960 cycles，瓶頸在輸出段（每列約 519 cycles）。
+
 **SOFTMAX 引擎（B，`npu_softmax.v`）。** 每列四步：讀入時查 `lut` 並求最大值；每 cycle 4 個元素查 `exp_acc` 並加總；算倒數；每 cycle 輸出 1 個元素。倒數的 7 次乘法和每個輸出的乘法都送進 GEMM 的 requant 管線（SRDHM、RoundingDivideByPOT、加 zero-point、clamp 正好相同），不另外使用 DSP。兩個列緩衝交替使用，計算目前這一列時載入下一列。
 
 **載入和輸出都與計算重疊。** B 的 W 與 X 載入是兩條獨立的命令流（共用讀取埠）：X 優先，X 兩個 slot 都滿時由 W 填空檔，所以下一個 W slab 在目前 slab 計算時就載入。每個 PE 在收到一個 tile 的最後一個 K 元素後，自己把累加結果存進結果暫存器，所以下一個 tile 緊接著送入陣列，不必等陣列排空；requant 與結果輸出和下一個 tile 的計算同時進行。只有在上一個 tile 的結果還沒全部送進 requant 管線時，下一個 tile 的最後一個 K 元素才會等待。B 依每個 tile 的 context 收結果，W slot（含 Qparams）在該 slab 最後一個 tile 的結果輸出完才釋放。
@@ -137,7 +139,7 @@ B 用 CPU D-cache ↔ NPU 的 req/ack 完成以下流程：
 
 C 不呼叫 `cbo_clean()` 或 `cbo_invalidate()`，也不另發 coherence 指令。**直接輪詢和 CPU/NPU 重疊執行用同一套硬體流程。**
 
-v1 實作（B）：NPU 的 `coh_req/op/lo/hi` 與 CPU 的 `coh_ack/err` 是 [NPU.v](./Platform/hw/srcs/NPU.v) 和 [CPU.v](./Platform/hw/srcs/sources_1/imports/CPU.v) 之間的獨立訊號，不經過 AXI。[dcache_npu_arb.v](./Platform/hw/srcs/sources_1/imports/dcache_npu_arb.v) 只在 D-cache 閒置、且 CPU 的 MEM 階段沒有任何記憶體指令在途時，把 cache 交給 NPU。這顆 CPU 發出 load/store 後會繼續執行後面的指令，`START` 可能在前一筆 store 還沒進 cache 時就已執行（slow path 的存取要約 3 個 cycle 才到 cache），所以必須等 MEM 清空，才能保證 `START` 之前的所有 store 都會被 clean 寫回。NPU 使用期間到達的 CPU 請求會暫存，等 NPU 完成後重送，所以 CPU 只會覺得那次存取比較慢。兩種操作都沿用 [dcache_pro.v](./Platform/hw/srcs/sources_1/imports/dcache_pro.v) 原有的逐 set walk。D-cache 已加大為 128 KiB（2 ways × 2048 sets × 32-byte lines），每次 walk 約 2048 個 cycle 加上 dirty line 的寫回：
+v1 實作（B）：NPU 的 `coh_req/op/lo/hi` 與 CPU 的 `coh_ack/err` 是 [NPU.v](./Platform/hw/srcs/NPU.v) 和 [CPU.v](./Platform/hw/srcs/sources_1/imports/CPU.v) 之間的獨立訊號，不經過 AXI。[dcache_npu_arb.v](./Platform/hw/srcs/sources_1/imports/dcache_npu_arb.v) 只在 D-cache 閒置、且 CPU 的 MEM 階段沒有任何記憶體指令在途時，把 cache 交給 NPU。這顆 CPU 發出 load/store 後會繼續執行後面的指令，`START` 可能在前一筆 store 還沒進 cache 時就已執行（slow path 的存取要約 3 個 cycle 才到 cache），所以必須等 MEM 清空，才能保證 `START` 之前的所有 store 都會被 clean 寫回。NPU 使用期間到達的 CPU 請求會暫存，等 NPU 完成後重送，所以 CPU 只會覺得那次存取比較慢。兩種操作都沿用 [dcache_pro.v](./Platform/hw/srcs/sources_1/imports/dcache_pro.v) 原有的逐 set walk。D-cache 為 32 KiB（2 ways × 512 sets × 32-byte lines），每次 walk 約 512 個 cycle 加上 dirty line 的寫回：
 
 - `op=0`：寫回所有 dirty lines，也就是 fence.i 的那一趟。第 1 步只做這一次，就同時涵蓋 descriptor、X、W、Qparams，以及 Y 和共用 line 的其他 bytes。
 - `op=1`：把 `[lo, hi]` 內的 lines 先寫回 dirty 的、再全部 invalidate。第 3 步以 Y 的外框範圍呼叫一次。範圍內不含 Y byte 的間隙 lines（例如交錯的 heads）若被 CPU 合法寫髒，會先寫回再 invalidate，不會遺失。
@@ -146,7 +148,7 @@ walk 寫回失敗時，`STATUS` 回報 `ERROR`，原因碼 4。
 
 ### Cache-line 對齊和 CPU 的記憶體使用規則
 
-現有 D-cache cache line 是 32 bytes（D-cache 共 128 KiB，見 [dcache_pro.v](./Platform/hw/srcs/sources_1/imports/dcache_pro.v) 的 `IDX_W`）。
+現有 D-cache cache line 是 32 bytes（D-cache 共 32 KiB，見 [dcache_pro.v](./Platform/hw/srcs/sources_1/imports/dcache_pro.v) 的 `IDX_W`）。
 
 - **直接輪詢**：C 在 `START` 後只查 `STATUS`，`DONE` 前不讀寫 Y 覆蓋的 cache lines，也不修改 X、W、descriptor 或 Qparams。Y 不必 32-byte 對齊，可直接用 tensor arena 中的緊密輸出，不另做對齊複製。
 - **重疊執行**：C 必須讓 Y 的起始位址對齊 32 bytes，把整塊 Y 的**配置大小**向上補到 32 bytes 的倍數，並保留末端的補齊空間，不與其他資料共用 cache line。這不是補每一列，也不改 M/N 或 row stride。從 `START` 受理到 `DONE`，CPU 只做不依賴 Y、且不碰 Y 所在 cache lines 的工作；也不覆寫 NPU 正在用的輸入、descriptor 或 Qparams。

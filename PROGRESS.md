@@ -277,3 +277,21 @@ make -C Platform/hw/tests/npu test
 - NPU 載入 activation 時建立 32-token tile 的遮罩，跳過整組為零的 K 位置。韌體用 `x_offset=128` 把 FFN2 的 activation 中心化，Qparams 存原始 bias。條件與排程見 [DESIGN.md §5](./DESIGN.md#ffn2-跳零)。
 - 從 5 筆公開和 30 筆隨機輸入擷取 245 個完整尺寸的 FFN2 工作。約 72.0% 的 K 位置在其 32-token tile 中全為零。Verilator 平均每個工作從 697,116 降至 461,534 cycles（−33.79%），所有 INT8 輸出與 TFLM 參考逐 byte 相符。
 - `make -C Platform/hw/tests/npu test` 全部通過。新增全零 tile、非零尾端，以及下一筆工作遇到寫回反壓的測試。整合後的 host_sim 在 5 筆公開和 30 筆隨機輸入上也與原始模型逐位元一致。
+
+### LayerNorm pipeline 與 75 MHz（2026-12-19）
+
+以 FFN2 跳零的 `37bfa07` 為基準，同一塊 Arty A7、預設韌體，5 筆公開 Golden 全部通過。每一步各 build 一份 bitstream 上板。
+
+| 版本 | 時脈 | 5 筆推論總 cycles | UART 時間 | Golden |
+| --- | ---: | ---: | ---: | ---: |
+| `37bfa07`（D-cache 128 KiB） | 65 MHz | 83,028,815 | 1,277 ms | 5/5 |
+| D-cache 改回 32 KiB | 70 MHz | 82,803,821 | 1,182 ms | 5/5 |
+| + LayerNorm 三段管線 | 70 MHz | 74,335,258（−10.2%） | 1,061 ms | 5/5 |
+| + dispatcher 暫存器 | **75 MHz** | **74,988,180** | **999 ms（−21.8%）** | **5/5** |
+
+- D-cache：LayerNorm 和 SOFTMAX 改由 NPU 執行後，CPU 不再隨機查 64 KB 的表，128 KiB 已沒有效益（cycles 幾乎不變），只占 BRAM 和 timing。改回 32 KiB 後 BRAM 90.7%→73.0%，coherence walk 從約 2048 降到約 512 cycles。
+- 時脈：HEAD 在 70 MHz 只差一條路徑（WNS −0.089 ns，D-cache FSM → tag LUTRAM → 寫回）；32 KiB 版 70 MHz 通過（WNS +0.138 ns）。75 MHz 時剩下 4 條違規都在 descriptor 暫存器 → `kw_log`／slab 寬度 → reader 長度，把 `kw_log`、`slab_log`、`slab_cols`、`xs`、`sparse_x` 改為暫存器（它們在 T_CHECK 之後才用到，Verilator 每個工作的 cycles 完全相同）。80 MHz 沒通過（WNS −0.587 ns，56 條）。
+- 75 MHz 的 cycles 比 70 MHz 多 0.65M：MIG 的 DDR 時脈不變，同一次 DDR 存取換算成 CPU cycles 變多。
+- LayerNorm 管線：見 [DESIGN.md §5](./DESIGN.md)。Verilator 125×512 工作 291,282 → 159,960 cycles；其他形狀也都縮短。
+- 75 MHz 最終版 timing：WNS **+0.128 ns**、WHS **+0.006 ns**，0 條違規；LUT 64.9%、slice 94.9%、BRAM 73.0%、DSP 96.7%。
+- 驗證：`make -C Platform/hw/tests/npu test` 93 項全部 PASS（D-cache 32 KiB 的 coherence 測試也通過）；三份 bitstream 上板各 5/5 PASS。

@@ -76,6 +76,16 @@ Verification: outputs are bit-identical to the original model on the 5 public te
   **10.84%** from the 7×32 baseline. Full-SoC post-route WNS was +0.178 ns and
   WHS was +0.011 ns. See [design details](./DESIGN.md#ffn2-跳零) and
   [measurements](./PROGRESS.md#ffn2-跳零2026-12-19).
+- **Pipelined LayerNorm engine, 75 MHz** (`npu_ln.v`, `npu_dispatch.v`): the LayerNorm
+  engine works on three rows at once. While it writes row r it computes the mean and
+  variance of row r+1 and reads row r+2 (double-buffered row buffers, results, outputs and
+  table rows; DESIGN.md §5). A 125×512 job takes 159,960 cycles instead of 291,282, with the
+  same table lookups and therefore the same bytes. The D-cache is back to its original
+  32 KiB, and a few descriptor-derived values in the dispatcher are now registered. With
+  these changes the clock is raised from 65 to **75 MHz** (`PLATFORM_CLOCK_HZ`). On the
+  board, the five public Golden tests passed in **74,988,180 cycles, 999 ms**, down from
+  83,028,815 cycles and 1,277 ms at 65 MHz. Full-SoC post-route WNS was +0.128 ns and WHS
+  was +0.006 ns. See [measurements](./PROGRESS.md#layernorm-pipeline-與-75-mhz2026-12-19).
 - **LayerNorm and softmax engines in the NPU** (`npu_ln.v`, `npu_softmax.v`): started by the
   same `START` instruction and 96-byte descriptor as a matrix job (`DESIGN.md` §1), using the
   NPU's existing 32-bit AXI master. Both compute exactly what the CPU kernels compute, from
@@ -83,8 +93,9 @@ Verification: outputs are bit-identical to the original model on the 5 public te
   comparisons (its four 64 KB tables use the GEMM's idle W buffers); softmax does its
   multiplications in the GEMM's requantization pipeline. The CPU kernels remain as the
   fallback for other shapes and for `-DNPU_ENABLE=0`.
-- **CPU micro-architecture (TA Q&A: allowed)**: D-cache enlarged to 128 KiB (2 ways × 2048
-  sets, 32-byte lines; AXI unchanged), and three RTL changes for timing on the CPU's critical
+- **CPU micro-architecture (TA Q&A: allowed)**: the D-cache keeps its original 32 KiB
+  (2 ways × 512 sets, 32-byte lines; `IDX_W` in `dcache_pro.v`; it was 128 KiB until the
+  LayerNorm engine moved to the NPU), and three RTL changes for timing on the CPU's critical
   path: an equivalent form of the frontend redirect, the D-cache request select in `MEM.v`
   taken from a register, and a second load/store right behind another one now enters EX when
   the first completes (a registered signal) instead of on the D-cache's combinational tag hit
