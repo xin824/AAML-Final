@@ -102,6 +102,15 @@ Verification: outputs are bit-identical to the original model on the 5 public te
   full-SoC post-route WNS is **+0.052 ns** and WHS **+0.011 ns**. On the board, the five
   public Golden tests passed in **77,077,600 cycles, 963 ms**. See
   [measurements](./PROGRESS.md#80-mhz-與-kn-權重-4-bytescycle2026-12-20).
+- **NPU reads in 64-beat bursts** (`npu_dispatch.v`): the NPU's AXI read DMA now issues
+  64-beat (256-byte) INCR bursts with up to 4 in flight (1 KiB FIFO) instead of 16-beat
+  bursts (256 bytes in flight). Same AXI master and ports, `ARSIZE` and `ARBURST`; only
+  `ARLEN` goes up to 63 (AXI4 allows 1..256 beats; no burst crosses 4 KiB). On the board,
+  streaming reads had reached only about 3.2 of the 4 bytes/cycle of the 32-bit port. FFN2,
+  the M=1 FCs and the LayerNorm table loads are read-bound, and FFN1's waits behind its
+  output writes disappear. The five public Golden tests passed in **71,142,652 cycles,
+  889 ms** (−7.7%); Vivado 2024.1 post-route WNS **+0.118 ns**, WHS **+0.013 ns**. See
+  [measurements](./PROGRESS.md#ddr-讀取診斷與-64-beat-burst2026-12-20).
 - **LayerNorm and softmax engines in the NPU** (`npu_ln.v`, `npu_softmax.v`): started by the
   same `START` instruction and 96-byte descriptor as a matrix job (`DESIGN.md` §1), using the
   NPU's existing 32-bit AXI master. Both compute exactly what the CPU kernels compute, from
@@ -124,6 +133,9 @@ Verification: outputs are bit-identical to the original model on the 5 public te
   A random-program test of the core is in `Platform/hw/tests/cpu` (`make -C
   Platform/hw/tests/cpu test`).
 - Optional per-op cycle profile: `make -C Platform/sw all BUILD_DIR=$PWD/Platform/build/sw APP_DEFINES=-DTFLM_OP_PROFILE`.
+  Diagnostics only (not in the default build): `-DNPU_JOB_PROF` prints the NPU cycles per
+  job shape, and `-DNPU_DDR_DIAG` logs each NPU matrix job's DDR banks and cycles and then
+  replays two jobs with other buffer placements.
 
 ### Custom memory layout
 The custom model keeps the original tensors' int8 memory layout; the only extra model

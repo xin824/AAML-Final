@@ -16,6 +16,10 @@
 extern "C" void npu_prof_reset(void);
 extern "C" void npu_prof_print(void);
 #endif
+#ifdef NPU_DDR_DIAG
+extern "C" void npu_diag_inference_done(void);
+extern "C" void npu_ddr_diag(void);
+#endif
 #ifdef TFLM_OP_PROFILE
 #include <new>
 
@@ -130,6 +134,9 @@ void tflm_run_inference(void) {
 #ifdef NPU_JOB_PROF
     npu_prof_print();
 #endif
+#ifdef NPU_DDR_DIAG
+    npu_diag_inference_done();
+#endif
   }
 
   print_profile_summary();
@@ -137,4 +144,7 @@ void tflm_run_inference(void) {
     printf("\nTotal for %u samples:\n", (unsigned)sample_count);
     print_duration(total_cycles);
   }
+#ifdef NPU_DDR_DIAG
+  npu_ddr_diag();
+#endif
 }

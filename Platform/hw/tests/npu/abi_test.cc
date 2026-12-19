@@ -197,9 +197,9 @@ class Sim {
       r_presented = Chance(75);
     if (r_presented) {
       const auto& burst = reads_in_flight.front();
-      const uint32_t addr = burst.addr + 4 * std::min(burst.sent, (burst.beats & 0xff) - 1);
-      const bool malformed = burst.beats & 0x100;
-      const int total = (burst.beats & 0xff) + (malformed ? 1 : 0);
+      const uint32_t addr = burst.addr + 4 * std::min(burst.sent, (burst.beats & 0x1ff) - 1);
+      const bool malformed = burst.beats & 0x1000;
+      const int total = (burst.beats & 0x1ff) + (malformed ? 1 : 0);
       dut.M_AXI_RVALID = 1;
       dut.M_AXI_RDATA = Word(addr);
       dut.M_AXI_RRESP = inject_read_error == addr ? 2 : 0;
@@ -284,8 +284,8 @@ class Sim {
 
     if (dut.M_AXI_RVALID && dut.M_AXI_RREADY) {
       auto& burst = reads_in_flight.front();
-      const bool malformed = burst.beats & 0x100;
-      const int total = (burst.beats & 0xff) + (malformed ? 1 : 0);
+      const bool malformed = burst.beats & 0x1000;
+      const int total = (burst.beats & 0x1ff) + (malformed ? 1 : 0);
       r_presented = false;
       if (++burst.sent == total) reads_in_flight.pop_front();
     }
@@ -293,15 +293,17 @@ class Sim {
       const uint32_t addr = dut.M_AXI_ARADDR;
       const int beats = dut.M_AXI_ARLEN + 1;
       Require(cleaned_job == job, "AXI read before the D-cache clean was acknowledged");
+      // AXI4 INCR: 1..256 beats, never across a 4 KiB boundary (the NPU's
+      // reader issues up to 64; SmartConnect's MAX_BURST_LENGTH is 256).
       Require(dut.M_AXI_ARSIZE == 2 && dut.M_AXI_ARBURST == 1 && addr % 4 == 0 &&
-                  beats <= 16 && addr % 4096 + 4 * beats <= 4096 && addr >= kDdr &&
+                  beats <= 256 && addr % 4096 + 4 * beats <= 4096 && addr >= kDdr &&
                   addr + 4 * beats <= kDdr + kDdrSize, "invalid AR");
       bool malformed = false;
       for (int i = 0; i < beats; ++i) {
         ++reads.at((addr + 4 * i - kDdr) / 4);
         if (inject_read_error == addr + 4 * i && malformed_read) malformed = true;
       }
-      reads_in_flight.push_back({addr, beats | (malformed ? 0x100 : 0), 0,
+      reads_in_flight.push_back({addr, beats | (malformed ? 0x1000 : 0), 0,
                                  cycle + 3 + long(rng() % 12)});
       ++bursts_read;
       max_reads_in_flight = std::max<int>(max_reads_in_flight, reads_in_flight.size());

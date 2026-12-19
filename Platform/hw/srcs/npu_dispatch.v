@@ -273,7 +273,10 @@ module npu_dispatch (
     reg [31:0] rd_cmd_addr;
     reg [15:0] rd_cmd_len;
 
-    npu_axi_rd reader (
+    // 64-beat (256-byte) bursts, up to 4 in flight with a 1 KiB FIFO: with
+    // 16-beat bursts (256 bytes in flight) streaming reads reached only about
+    // 3.2 of the 4 bytes/cycle on the board (DDR latency); AXI4 allows 256 beats.
+    npu_axi_rd #(.DEPTH_LOG2(8), .MAX_BURST(64)) reader (
         .clk(clk), .rst_n(rst_n), .clear(start_job), .abort(abort),
         .cmd_valid(rd_cmd_valid), .cmd_ready(rd_cmd_ready), .cmd_addr(rd_cmd_addr),
         .cmd_len(rd_cmd_len), .cmd_word(rd_cmd_word),

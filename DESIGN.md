@@ -119,6 +119,8 @@ LayerNorm 引擎以列為單位分成三段管線，同時處理三列：載入�
 
 **載入和輸出都與計算重疊。** B 的 W 與 X 載入是兩條獨立的命令流（共用讀取埠）：X 優先，X 兩個 slot 都滿時由 W 填空檔，所以下一個 W slab 在目前 slab 計算時就載入。每個 PE 在收到一個 tile 的最後一個 K 元素後，自己把累加結果存進結果暫存器，所以下一個 tile 緊接著送入陣列，不必等陣列排空；requant 與結果輸出和下一個 tile 的計算同時進行。只有在上一個 tile 的結果還沒全部送進 requant 管線時，下一個 tile 的最後一個 K 元素才會等待。B 依每個 tile 的 context 收結果，W slot（含 Qparams）在該 slab 最後一個 tile 的結果輸出完才釋放。
 
+**讀取 DMA 用 64-beat burst。** B 的讀取 DMA 以 32-bit INCR burst 讀 DDR，每個 burst 最多 64 beats（256 bytes）且不跨 4 KiB，最多 4 個 burst 在途；只在 1 KiB 的資料 FIFO 有空間收下整個 burst 時才送出 AR，所以 `RREADY` 一直為 1。原本最多 4 個 16-beat burst（256 bytes）在途，板上連續讀取只到約 3.2 B/cycle；加長後 FFN2、M=1 FC 和 LayerNorm 載表都變快（見 PROGRESS）。
+
 **`[K][N]` 的 W 每 cycle 寫 4 bytes。** `[K][N]` layout（`P·V` 的 V）在 DDR 中同一個 K 的相鄰欄是連續的 bytes。W 起點、row stride 和 batch stride（多 batch 時）都是 4-byte 對齊時，B 以 32-bit word 讀取，一個 word 是同一個 K、欄 `c..c+3`（`c` 為 4 的倍數）；A 把這 4 個 bytes 同時寫進 4 個 W bank（欄 `c` 對應 bank `c mod 16`），位址和 byte lane 與逐 byte 寫入相同。不對齊時仍逐 byte 載入。
 
 C 不傳 PE 數量、slab 寬度或 BRAM 容量，也不按 tile 拆指令。上述數字是 A/B 的 v1 配置，不是 HW/SW ABI。

@@ -366,3 +366,45 @@ make -C Platform/hw/tests/npu test
 - cycles 比 75 MHz 多 0.6%：`P·V` 省下的 cycles 被抵掉一部分。可能的原因是 MIG 的 DDR 時脈不變，每次 DDR 存取換算成 CPU cycles 變多（70→75 MHz 時也多了 0.9%），以及每個分支多 1 cycle。
 - 驗證：`make -C Platform/hw/tests/npu test` 99 項 PASS；`make -C Platform/hw/tests/cpu test SEEDS="1 1000"` 1000 個隨機程式 PASS。
 - 80 MHz 的 setup 餘量只有 +0.052 ns，之後任何 RTL 修改都要用 2024.1 重跑 build 確認。
+
+### DDR 讀取診斷與 64-beat burst（2026-12-20）
+
+以 `3120e96`（80 MHz，963 ms）為基準，全部用 Vivado 2024.1 build、同一塊板子。
+
+**FFN1 為什麼變慢。** 80 MHz 的逐 job profile 中，FFN1（125×2048×512）每個 669K cycles，Verilator 只要 624K。75→80 MHz 時 FFN1 的 cycles 多了 5.8%，實際時間（約 8.4 ms）卻幾乎不變，表示它在等 DDR。
+
+MIG（`mig_b.prj`）的位址對應是 BANK_ROW_COLUMN：DDR 位址每 32 MiB 是同一個 bank，一個 DDR row 是 2 KiB。模型權重大多在 bank 0，tensor arena 在 bank 1。診斷韌體（`-DNPU_DDR_DIAG`）跑完 5 筆測試後，重播同一個工作，只改 W、Y 的位置或 Y 的 row stride（每種 3 次，兩輪結果一致）：
+
+| 重播 | cycles |
+| --- | ---: |
+| FFN1 原樣（W 在 bank 0，Y 在 bank 1） | ~667K |
+| FFN1，W／Y 移到其他不同 bank | ~665–666K |
+| FFN1，W 和 Y 在同一個 bank | ~671–672K |
+| FC 125×512×512，Y stride 512／1024 | 173.4K／173.4K |
+| FC 125×512×512，Y stride 2048 | **184.3K** |
+
+- bank 位置只差 1% 以內。差別在 Y stride：2048 時每個 token 的輸出都在不同 DDR row，FC 的 74 個 7-row group 共多 10.9K；按 group 數換算到 FFN1（293 個）正好是 43K，也就是板上和 Verilator 的差距。
+
+**讀取 DMA。** M=1 的 FC 幾乎只有讀取，卻只跑到 3.1–3.3 B/cycle（32-bit 埠上限 4）。讀取 DMA 原本最多 4 個 16-beat burst 在途（256 bytes），DDR 延遲下不夠填滿。兩個變體（只改 `npu_axi_rd` 的參數，AXI master、埠、`ARSIZE`、`ARBURST` 都不變）：
+
+| 版本 | 在途 | WNS | WHS | 5 筆推論總 cycles | UART 時間 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `3120e96` | 4 × 16 beats（256 B） | +0.052 ns | +0.011 ns | 77,077,600 | 963 ms |
+| V1 | 8 × 16 beats（512 B） | +0.078 ns | +0.005 ns | 71,725,863 | 896 ms |
+| **V3（本版）** | **4 × 64 beats（1 KiB）** | **+0.118 ns** | **+0.013 ns** | **71,142,652** | **889 ms（−7.7%）** |
+
+test 0 逐 job（`-DNPU_JOB_PROF`，同一種工作的 cycles 加總）：
+
+| 工作 | `3120e96` | V1 | V3 |
+| --- | ---: | ---: | ---: |
+| FFN2 125×512×2048 ×7 | 3,081,866 | 2,638,459 | **2,518,010**（−18.3%） |
+| FFN1 125×2048×512 ×7 | 4,686,336 | 4,340,747 | 4,340,799（−7.4%） |
+| M=1 FC（512×512 ×7、2048×512、512×2048） | 1,216,847 | 1,064,139 | 1,064,139（−12.5%） |
+| LayerNorm ×15 | 2,293,721 | 2,139,387 | 2,140,140（−6.7%） |
+| FC 125×512×512 ×14 | 2,425,359 | 2,388,733 | 2,388,737（−1.5%） |
+
+- FFN1 降到每個 620K，低於 Verilator 的 624K：讀取在途夠多後，被輸出寫回擋住的等待也被蓋過，所以不需要另外合併寫回。
+- V1 和 V3 只在 FFN2 不同（V3 少約 120K）。FFN2 現在約達讀取上限的 91%，M=1 FC 約 90%。
+- Verilator 的 DDR 模型延遲只有 3–14 cycles，所以模擬中三版 cycles 只在雜訊範圍內變動，必須上板量。
+- 驗證：`make -C Platform/hw/tests/npu test` 99 項 PASS；上板 5/5 PASS。`abi_test.cc` 的讀取 burst 檢查原本是自訂的 ≤16 beats，改為 AXI4 的上限（≤256 beats、不跨 4 KiB），並把模型中 malformed 標記移到較高位元，讓 256 beats 也能正確模擬。
+- 資源：LUT 68.2%、slice 95.9%、BRAM 73.0%、DSP 96.7%。
