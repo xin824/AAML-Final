@@ -86,6 +86,12 @@ class Generator {
       }
       Emit(I(0, 1, 0, 0, 0x67));               // ret
     }
+    // A return with a nonzero offset, jalr x0, 4(ra): it skips the
+    // instruction after its call. The RAS predicts it as a return, but the
+    // core trusts the prediction only for offset 0, so EX must redirect.
+    skip_function = code.size();
+    for (int i = 0, n = 1 + Pick(4); i < n; ++i) Simple();
+    Emit(I(4, 1, 0, 0, 0x67));
     code[skip] = J(int(code.size() - skip) * 4, 0);
     while (int(code.size()) < length) Step();
     // Epilogue: registers to memory, D-cache to DRAM, halt.
@@ -100,6 +106,7 @@ class Generator {
   std::mt19937 rng;
   std::vector<uint32_t> code;
   std::vector<size_t> functions;
+  size_t skip_function = 0;
 
   uint32_t Word() { return rng(); }
   int Pick(int n) { return int(rng() % uint32_t(n)); }
@@ -186,7 +193,15 @@ class Generator {
       for (int i = 0; i < body; ++i) Pick(6) ? Simple() : Branch(1 + Pick(3));
       Emit(I(-1, 31, 0, 31, 0x13));
       Emit(B(int(top - code.size()) * 4, 0, 31, 1));
-    } else if (p < 90) Call(functions[Pick(4)]);
+    } else if (p < 90) {
+      if (Pick(4)) {
+        Call(functions[Pick(4)]);
+      } else {                                             // returns past the addi
+        Call(skip_function);
+        const int r = Free();
+        Emit(I(1, r, 0, r, 0x13));
+      }
+    }
     else if (p < 93) {                                     // jal over a few instructions
       const size_t at = Emit(0);
       for (int i = 0, n = 1 + Pick(4); i < n; ++i) Simple();

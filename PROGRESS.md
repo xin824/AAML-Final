@@ -295,3 +295,30 @@ make -C Platform/hw/tests/npu test
 - LayerNorm 管線：見 [DESIGN.md §5](./DESIGN.md)。Verilator 125×512 工作 291,282 → 159,960 cycles；其他形狀也都縮短。
 - 75 MHz 最終版 timing：WNS **+0.128 ns**、WHS **+0.006 ns**，0 條違規；LUT 64.9%、slice 94.9%、BRAM 73.0%、DSP 96.7%。
 - 驗證：`make -C Platform/hw/tests/npu test` 93 項全部 PASS（D-cache 32 KiB 的 coherence 測試也通過）；三份 bitstream 上板各 5/5 PASS。
+
+### Vivado 2024.1 timing（2026-12-19）
+
+助教以 `make prog` 從原始碼重新 build，據同學轉述使用 Vivado 2024.1。上一節的 bitstream 都是用本機的 Vivado 2025.2 build 的。改用 2024.1 後，`e097879` 在 75 MHz 有 8 條違規，WNS **−0.126 ns**。這台伺服器裝了 2024.1 後，重現出同樣 8 條、同樣的 slack，與同學的結果逐條相同：
+
+| 路徑 | slack（2024.1） | 修正 |
+| --- | ---: | --- |
+| 暫存器檔（負緣寫入，只有半個週期）→ RAS 驗證用的 jalr 目標暫存器 | −0.126 ns | `Backend_top.v`：拿掉加法器，直接存 rs1；RAS 只預測 `ret` 類 jalr，偏移為 0 時目標就是 rs1，偏移不為 0 時標為不可信，走原本的 EX 重導向 |
+| `issue_k` → 稀疏遮罩 → `issue` → 92 個 X/W BRAM 的讀取致能 | −0.116 ns | `npu_gemm.v`：FEED 期間每拍都讀，資料只在 `bram_valid` 時使用；FEED 期間 active slot 不會被寫入 |
+| WB 轉送 → 分支比較 → 前端指令佇列 | −0.072 ns | 前兩項修正後佈局改變，這條變成 +0.22 ns |
+
+另外兩項是 80 MHz 實驗時找到的近臨界路徑，一併保留：
+- `npu_dispatch.v`：下一個 tile 的大小與 last 旗標改為暫存器。tile_fire 不會連續兩拍發生，所以使用時一定是最新值。
+- `npu_ln.v`：寫表訊號延後一拍送出。LN 執行時 GEMM 閒置，寫入不會被擋下，`loads_pending` 也涵蓋這一拍。
+
+結果（Vivado 2024.1，75 MHz，同一份 75 MHz 韌體）：
+
+| bitstream | WNS | WHS | 上板 | 5 筆推論總 cycles |
+| --- | ---: | ---: | ---: | ---: |
+| `e097879`（2025.2 build，上一節） | +0.128 ns | +0.006 ns | 5/5 | 74,988,180 |
+| `e097879`（2024.1 build） | −0.126 ns | +0.006 ns | 5/5 | 76,611,099 |
+| **本版（2024.1 build）** | **+0.098 ns** | **+0.012 ns** | **5/5** | **76,611,678（1,021 ms）** |
+
+- 同一份 RTL，用 2024.1 build 比用 2025.2 build 多 2.2% cycles。本版和 `e097879` 在 2024.1 下只差 579 cycles，所以差異來自 Vivado 版本，而不是這次的修改。兩版 Vivado 產生的 IP 設定檔只有中繼資料不同。多出的 cycles 可能來自 CPU 時脈與 MIG 時脈之間跨時脈同步的延遲。
+- 資源：LUT 68.1%、slice 95.6%、BRAM 73.0%、DSP 96.7%。
+- 驗證：`make -C Platform/hw/tests/npu test` 93 項 PASS，每個工作的 cycles 和修改前完全相同。`make -C Platform/hw/tests/cpu test` 新增偏移 4 的 return（`jalr x0, 4(ra)`，呼叫後放一條應被跳過的指令），2000 個隨機程式 PASS。把新的偏移檢查拿掉後，測試在第 1 個程式就失敗。
+- 80 MHz（2025.2）：以上修正後，最差路徑變成 WB 轉送 → 分支比較 → 前端指令佇列，WNS −0.596 ns，823 條違規。要過 80 MHz，必須把分支重導向拆成兩拍。已實作並通過 CPU 隨機測試（2000 個程式），2024.1、75 MHz 下 WNS +0.119 ns，上板 5/5、76,504,328 cycles；但目前沒有收進 main。

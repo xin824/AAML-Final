@@ -459,14 +459,36 @@ module npu_dispatch (
     wire [31:0] c_slab_left = n - {20'b0, c_slab};
     wire [31:0] c_stripe_left = (xs ? n : m) - {20'b0, c_stripe};
     wire [8:0] c_slab_n = c_slab_left > {23'b0, slab_cols} ? slab_cols : c_slab_left[8:0];
-    wire [2:0] c_tile_m = c_stripe_left > 7 ? 3'd7 : c_stripe_left[2:0];
+    wire [2:0] c_tile_m_c = c_stripe_left > 7 ? 3'd7 : c_stripe_left[2:0];
     wire [31:0] c_xs_left = m - {24'b0, c_group, 5'b0};        // tokens left
     wire [8:0] c_group_left = xs ? c_xs_left[8:0] : c_slab_n - {1'b0, c_group, 5'b0};
     // X-stationary: token group g is W-buffer column 32g of slot 32g / S.
     wire [7:0] xs_col = {c_group, 5'b0};
-    wire [7:0] xs_slot = xs_col >> slab_log;
-    wire [7:0] xs_group = (xs_col & (slab_cols[7:0] - 8'd1)) >> 5;
-    wire [5:0] c_tile_n = c_group_left > 32 ? 6'd32 : c_group_left[5:0];
+    wire [7:0] xs_slot_c = xs_col >> slab_log;
+    wire [7:0] xs_group_c = (xs_col & (slab_cols[7:0] - 8'd1)) >> 5;
+    wire [5:0] c_tile_n_c = c_group_left > 32 ? 6'd32 : c_group_left[5:0];
+    // The next tile's sizes and "last" flags are registered (timing: the
+    // subtract/compare chain from n, m and the counters was a critical
+    // path). They are functions of c_slab, c_stripe, c_group, c_batch and
+    // descriptor fields only. The counters change only on tile_fire or at
+    // job start, and the cycle after either never has a tile_fire (the
+    // engine is in FEED for at least one cycle after accepting a tile; a
+    // new job waits in C_WAIT for its loads), so the registered values are
+    // current whenever tile_fire uses them.
+    reg [2:0] c_tile_m;
+    reg [5:0] c_tile_n;
+    reg [7:0] xs_slot, xs_group;
+    reg c_last_group, c_last_stripe, c_slab_more, c_batch_more;
+    always @(posedge clk) begin
+        c_tile_m <= c_tile_m_c;
+        c_tile_n <= c_tile_n_c;
+        xs_slot <= xs_slot_c;
+        xs_group <= xs_group_c;
+        c_last_group <= c_group_left <= 32;
+        c_last_stripe <= c_stripe_left <= 7;
+        c_slab_more <= c_slab_left > {23'b0, slab_cols};
+        c_batch_more <= c_batch + 1 != batches;
+    end
 
     wire tile_ready, tile_done, result_valid;
     wire [2:0] result_row;
@@ -482,8 +504,6 @@ module npu_dispatch (
     wire result_fire = result_valid && result_ready;
     wire tile_valid = c_state == C_TILE && !abort && ctx_count != 4;
     wire tile_fire = tile_valid && tile_ready;
-    wire c_last_group = c_group_left <= 32;
-    wire c_last_stripe = c_stripe_left <= 7;
     wire inputs_loaded = x_loaded != c_xseq && w_loaded != c_wseq;
 
     npu_gemm engine (
@@ -495,7 +515,8 @@ module npu_dispatch (
         .w_slot(ln_run ? ln_tw_slot : s_slot),
         .w_col(ln_run ? {2'b0, ln_tw_col} : transposed_w ? s_idx[7:0] : s_row[7:0]),
         .w_k(ln_run ? ln_tw_k : transposed_w ? s_row[10:0] : s_idx[10:0]),
-        .w_data(rd_pack), .w_cnt(rd_cnt), .w_ready(w_ready),
+        .w_data(ln_run ? ln_tw_data : rd_pack), .w_cnt(ln_run ? ln_tw_cnt : rd_cnt),
+        .w_ready(w_ready),
         .q_valid(sink_on && s_type == TAG_Q && rd_out_valid && q_word == 2 && q_good),
         .q_slot(s_slot), .q_col(q_col), .q_bias(q_bias), .q_mult(q_mult),
         .q_shift(rd_word), .q_ready(q_ready),
@@ -772,10 +793,10 @@ module npu_dispatch (
                             end else begin
                                 c_wseq <= c_wseq + 1;
                                 c_stripe <= 0;
-                                if (c_slab_left > {23'b0, slab_cols}) begin
+                                if (c_slab_more) begin
                                     c_slab <= c_slab + {3'b0, slab_cols};
                                     c_ystripe_ptr <= c_yb;
-                                end else if (c_batch + 1 != batches) begin
+                                end else if (c_batch_more) begin
                                     c_batch <= c_batch + 1;
                                     c_slab <= 0;
                                     c_yb <= c_yb + y_bstride;

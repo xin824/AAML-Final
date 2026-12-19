@@ -408,7 +408,7 @@ wire id_rs1_hazard = (decode_rs1 != 5'd0) &
      (MEM_reg_wr_en    & (decode_rs1 == MEM_rd)));
 
 // Speculative jalr target computed straight off ID's raw register read
-// (reg_data1_out, not EX's forwarded reg_fwd_data1_o) -- cheap (one adder,
+// (reg_data1_out, not EX's forwarded reg_fwd_data1_o) -- cheap (no adder,
 // no ForwardUnit compare first), but only trustworthy when id_rs1_hazard is
 // clear. Only meaningful for a RAS-predicted return (same condition RAS.v
 // checks internally); computed unconditionally since gating it would just
@@ -417,8 +417,15 @@ wire id_rs1_hazard = (decode_rs1 != 5'd0) &
 // compare + the ALU's carry-chain adder on the path feeding
 // redirect_valid_o, which fans out to the whole frontend instruction
 // buffer's flush logic and blew timing by -2.8ns when first tried.
-wire [31:0] id_jalr_target = reg_data1_out + decode_imm;
-wire        id_jalr_target_valid = ~id_rs1_hazard;
+//
+// No adder: the register file is written on the falling edge, so its read
+// has only half a cycle to reach EX, and the 32-bit add after it was the
+// SoC's critical path at 80 MHz. Every return the RAS predicts (`ret` =
+// jalr x0, 0(ra)) has offset 0, so the target is rs1 itself; a jalr with
+// a nonzero offset is marked untrusted, which only forces the normal
+// EX-verified flush (correct, just no RAS shortcut for that rare case).
+wire [31:0] id_jalr_target = reg_data1_out;
+wire        id_jalr_target_valid = ~id_rs1_hazard & (ID_inst_out[31:20] == 12'd0);
 
 // EX's own live-signal-derived reg_wr_en, shared by both the pending buffer
 // (below) and the direct/normal path -- ~EX_is_mem_op: a load/store/CBO/

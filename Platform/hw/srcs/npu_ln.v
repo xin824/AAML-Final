@@ -47,11 +47,11 @@ module npu_ln (
     input  wire        rd_last,
 
     // Table loads into the GEMM W buffers.
-    output wire        tw_valid, tw_slot,
-    output wire [5:0]  tw_col,
-    output wire [10:0] tw_k,
-    output wire [31:0] tw_data,
-    output wire [2:0]  tw_cnt,
+    output reg         tw_valid, tw_slot,
+    output reg  [5:0]  tw_col,
+    output reg  [10:0] tw_k,
+    output reg  [31:0] tw_data,
+    output reg  [2:0]  tw_cnt,
     input  wire        tw_ready,
 
     // Table lookups (index [15:0] = {row, column} of a 256 x 256 table).
@@ -94,7 +94,7 @@ module npu_ln (
     reg [31:0] push_addr;
     reg [15:0] push_len, push_base;
     wire can_push = cq_cnt != 4 && !push;
-    wire loads_pending = cq_cnt != 0 || dq_cnt != 0 || push;
+    wire loads_pending = cq_cnt != 0 || dq_cnt != 0 || push || tw_valid;
 
     assign rd_cmd_valid = cq_cnt != 0 && dq_cnt != 8 && !abort;
     assign rd_cmd_addr = cq_addr[cq_rd];
@@ -108,12 +108,19 @@ module npu_ln (
     wire rd_fire = rd_valid && rd_ready;
     wire [15:0] pos = dq_base[dq_rd] + off;
 
-    assign tw_valid = rd_fire && to_w;
-    assign tw_slot = pos[15];
-    assign tw_col = {pos[14:13], dest[1:0], pos[12:11]};
-    assign tw_k = pos[10:0];
-    assign tw_data = rd_pack;
-    assign tw_cnt = rd_cnt;
+    // Table writes leave one cycle after the beat arrives (timing: the
+    // queue read and the 16-bit add above fed the W BRAMs' write enables).
+    // During a LayerNorm job the GEMM is idle, so tw_ready is always 1 and
+    // a registered write is never refused. loads_pending covers it, so the
+    // lookups (J_RUN) start only after the last table byte is written.
+    always @(posedge clk) begin
+        tw_valid <= rst_n && !abort && rd_fire && to_w;
+        tw_slot <= pos[15];
+        tw_col <= {pos[14:13], dest[1:0], pos[12:11]};
+        tw_k <= pos[10:0];
+        tw_data <= rd_pack;
+        tw_cnt <= rd_cnt;
+    end
 
     always @(posedge clk) begin
         if (!rst_n || abort) begin

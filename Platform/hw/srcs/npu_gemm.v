@@ -147,6 +147,12 @@ module npu_gemm (
     wire skip_word = active_sparse && k_mask == 0;
     wire last_k = k_index + 12'd1 == active_k;
     wire issue = state == FEED && !skip_word && (!last_k || (!o_active && !cap_pending));
+    // BRAM read enable: every FEED cycle, not just `issue` cycles. A read's
+    // data is used only in the cycle after an issue (bram_valid), so extra
+    // reads are ignored; this keeps the sparse-mask lookup and last_k compare
+    // off the enable of all X/W BRAMs (timing). Active slots are never
+    // written during FEED, so these reads never collide with a write.
+    wire feed = state == FEED;
     reg bram_valid, bram_first, bram_last;
     wire [7:0] x_read [0:ROWS-1];
     wire [7:0] w_read [0:COLS-1];
@@ -196,7 +202,7 @@ module npu_gemm (
             always @(posedge clk) begin
                 if (x_valid && x_ready && x_row == r && {1'b0, off} < x_cnt)
                     mem[{x_slot, at[10:2]}] <= x_data[8 * off +: 8];
-                if (issue)
+                if (feed)
                     read_data <= mem[{active_x_slot, k_index[10:2]}];
             end
         end
@@ -215,7 +221,7 @@ module npu_gemm (
         assign w_read[c] = lane_data[ln_mode ? w_lane[c / 4] : read_lane];
         assign w_read[c + 16] = lane_data[lane_hi];
         wire [15:0] o = lk_idx[c / 4];
-        wire w_en = ln_mode ? lk_en : issue;
+        wire w_en = ln_mode ? lk_en : feed;
         for (l = 0; l < 4; l = l + 1) begin : gen_lane
             localparam [1:0] LANE = l;
             (* ram_style = "block" *) reg [7:0] mem [0:4095];

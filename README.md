@@ -82,10 +82,16 @@ Verification: outputs are bit-identical to the original model on the 5 public te
   table rows; DESIGN.md §5). A 125×512 job takes 159,960 cycles instead of 291,282, with the
   same table lookups and therefore the same bytes. The D-cache is back to its original
   32 KiB, and a few descriptor-derived values in the dispatcher are now registered. With
-  these changes the clock is raised from 65 to **75 MHz** (`PLATFORM_CLOCK_HZ`). On the
-  board, the five public Golden tests passed in **74,988,180 cycles, 999 ms**, down from
-  83,028,815 cycles and 1,277 ms at 65 MHz. Full-SoC post-route WNS was +0.128 ns and WHS
-  was +0.006 ns. See [measurements](./PROGRESS.md#layernorm-pipeline-與-75-mhz2026-12-19).
+  these changes the clock is raised from 65 to **75 MHz** (`PLATFORM_CLOCK_HZ`).
+- **Timing closed with Vivado 2024.1** (`Backend_top.v`, `npu_gemm.v`, `npu_dispatch.v`,
+  `npu_ln.v`): the bitstream is built and checked with Vivado 2024.1. Four paths were shortened
+  without changing any result or NPU cycle count: the RAS return check compares the target
+  register directly instead of register + offset, the GEMM BRAMs read on every FEED cycle,
+  and a few tile sizes and the LayerNorm table writes are registered. With 2024.1 at 75 MHz,
+  full-SoC post-route WNS is **+0.098 ns** and WHS **+0.012 ns**. On the board, the five
+  public Golden tests passed in **76,611,678 cycles, 1,021 ms** (83,028,815 cycles and
+  1,277 ms at 65 MHz before the LayerNorm pipeline). See
+  [measurements](./PROGRESS.md#vivado-20241-timing2026-12-19).
 - **LayerNorm and softmax engines in the NPU** (`npu_ln.v`, `npu_softmax.v`): started by the
   same `START` instruction and 96-byte descriptor as a matrix job (`DESIGN.md` §1), using the
   NPU's existing 32-bit AXI master. Both compute exactly what the CPU kernels compute, from
@@ -95,11 +101,13 @@ Verification: outputs are bit-identical to the original model on the 5 public te
   fallback for other shapes and for `-DNPU_ENABLE=0`.
 - **CPU micro-architecture (TA Q&A: allowed)**: the D-cache keeps its original 32 KiB
   (2 ways × 512 sets, 32-byte lines; `IDX_W` in `dcache_pro.v`; it was 128 KiB until the
-  LayerNorm engine moved to the NPU), and three RTL changes for timing on the CPU's critical
+  LayerNorm engine moved to the NPU), and four RTL changes for timing on the CPU's critical
   path: an equivalent form of the frontend redirect, the D-cache request select in `MEM.v`
-  taken from a register, and a second load/store right behind another one now enters EX when
+  taken from a register, a second load/store right behind another one now enters EX when
   the first completes (a registered signal) instead of on the D-cache's combinational tag hit
-  (`PipelineCtrl.v`; one more cycle for back-to-back loads/stores, same results). A
+  (`PipelineCtrl.v`; one more cycle for back-to-back loads/stores, same results), and the
+  RAS return check uses the target register without an adder (`Backend_top.v`; a return
+  with a nonzero offset is simply not trusted and takes the normal EX redirect). A
   random-program test of the core is in `Platform/hw/tests/cpu` (`make -C
   Platform/hw/tests/cpu test`).
 - Optional per-op cycle profile: `make -C Platform/sw all BUILD_DIR=$PWD/Platform/build/sw APP_DEFINES=-DTFLM_OP_PROFILE`.
