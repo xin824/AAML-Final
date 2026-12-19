@@ -67,6 +67,11 @@ module dcache_npu_arb (
     reg cpu_busy;            // A CPU request reached the cache, no response yet.
     reg cbo_seen;            // The CBO level now held was already accepted.
     reg replay_valid, replay_issued;
+    // Copy of replay_valid that only selects dc_addr_o: the address feeds the
+    // cache's tag lookup and hit compare, so its select gets a register of its
+    // own instead of a branch of replay_valid's 70-load net (timing). Same
+    // next-state logic; dont_touch keeps synthesis from merging the two.
+    (* dont_touch = "true" *) reg replay_addr;
     reg [31:0] r_addr, r_data;
     reg [3:0] r_mask;
     reg r_rd, r_wr, r_flush, r_invalidate, r_writeback;
@@ -79,7 +84,7 @@ module dcache_npu_arb (
     wire replay_fire = replay_valid && !replay_issued && !npu_active && !npu_start &&
                        !cpu_busy && dc_rdy_i;
 
-    assign dc_addr_o = replay_valid ? r_addr : cpu_addr_i;
+    assign dc_addr_o = replay_addr ? r_addr : cpu_addr_i;
     assign dc_data_o = replay_valid ? r_data : cpu_data_i;
     assign dc_mask_o = replay_valid ? r_mask : cpu_mask_i;
     assign dc_rd_o         = pass ? cpu_rd_i         : replay_fire & r_rd;
@@ -104,6 +109,7 @@ module dcache_npu_arb (
             cpu_busy <= 1'b0;
             cbo_seen <= 1'b0;
             replay_valid <= 1'b0;
+            replay_addr <= 1'b0;
             replay_issued <= 1'b0;
             r_addr <= 32'd0;
             r_data <= 32'd0;
@@ -129,6 +135,7 @@ module dcache_npu_arb (
 
             if (cpu_pulse && !pass) begin
                 replay_valid <= 1'b1;
+                replay_addr <= 1'b1;
                 replay_issued <= 1'b0;
                 r_addr <= cpu_addr_i;
                 r_data <= cpu_data_i;
@@ -137,7 +144,10 @@ module dcache_npu_arb (
                     {cpu_rd_i, cpu_wr_i, cpu_flush_i, cpu_invalidate_i, cpu_writeback_i};
             end
             if (replay_fire) replay_issued <= 1'b1;
-            if (replay_valid && replay_issued && dc_vld_i) replay_valid <= 1'b0;
+            if (replay_valid && replay_issued && dc_vld_i) begin
+                replay_valid <= 1'b0;
+                replay_addr <= 1'b0;
+            end
 
             if ((pass && cpu_pulse) || replay_fire) cpu_busy <= 1'b1;
             else if (dc_vld_i) cpu_busy <= 1'b0;

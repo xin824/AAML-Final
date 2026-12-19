@@ -92,6 +92,16 @@ Verification: outputs are bit-identical to the original model on the 5 public te
   public Golden tests passed in **76,611,678 cycles, 1,021 ms** (83,028,815 cycles and
   1,277 ms at 65 MHz before the LayerNorm pipeline). See
   [measurements](./PROGRESS.md#vivado-20241-timing2026-12-19).
+- **80 MHz, `[K][N]` weights at 4 bytes/cycle** (`npu_dispatch.v`, `npu_gemm.v`,
+  `Backend_top.v`, `PipelineCtrl.v`, `dcache_npu_arb.v`): the `P·V` BATCH_MATMULs read V in
+  `[K][N]` layout, which was loaded one byte per cycle. When V's base and strides are
+  4-byte aligned (always true here), each 32-bit word now holds 4 columns of one K row and is
+  written to 4 W banks in one cycle; unaligned jobs keep the byte path. The CPU's branch/jump
+  redirect is registered (one more cycle per branch, jump or fence), and two NPU/D-cache
+  select paths are shortened. The clock is raised from 75 to **80 MHz**. With Vivado 2024.1,
+  full-SoC post-route WNS is **+0.052 ns** and WHS **+0.011 ns**. On the board, the five
+  public Golden tests passed in **77,077,600 cycles, 963 ms**. See
+  [measurements](./PROGRESS.md#80-mhz-與-kn-權重-4-bytescycle2026-12-20).
 - **LayerNorm and softmax engines in the NPU** (`npu_ln.v`, `npu_softmax.v`): started by the
   same `START` instruction and 96-byte descriptor as a matrix job (`DESIGN.md` §1), using the
   NPU's existing 32-bit AXI master. Both compute exactly what the CPU kernels compute, from
@@ -107,8 +117,11 @@ Verification: outputs are bit-identical to the original model on the 5 public te
   the first completes (a registered signal) instead of on the D-cache's combinational tag hit
   (`PipelineCtrl.v`; one more cycle for back-to-back loads/stores, same results), and the
   RAS return check uses the target register without an adder (`Backend_top.v`; a return
-  with a nonzero offset is simply not trusted and takes the normal EX redirect). A
-  random-program test of the core is in `Platform/hw/tests/cpu` (`make -C
+  with a nonzero offset is simply not trusted and takes the normal EX redirect). For
+  80 MHz the EX redirect is registered (`Backend_top.v`): it reaches the frontend one cycle
+  later, and while a branch, jump or fence is in EX nothing new enters EX (`PipelineCtrl.v`),
+  so no wrong-path instruction executes; the branch predictor also learns one cycle later.
+  A random-program test of the core is in `Platform/hw/tests/cpu` (`make -C
   Platform/hw/tests/cpu test`).
 - Optional per-op cycle profile: `make -C Platform/sw all BUILD_DIR=$PWD/Platform/build/sw APP_DEFINES=-DTFLM_OP_PROFILE`.
 

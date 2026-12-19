@@ -157,7 +157,31 @@ wire control_mispredict = control_resolved &&
 
 wire fencei_flush = EX_pc_valid_out && EX_done && EX_fetch_invalid_out;
 
-wire redirect_flush = control_mispredict | fencei_flush;
+wire redirect_ex = control_mispredict | fencei_flush;   // resolved in EX this cycle
+
+// Registered redirect (timing): forwarding -> branch compare -> mispredict
+// -> frontend flush was the SoC's critical path. A redirect resolved in EX
+// reaches the frontend and the ID/EX squash one cycle later. To keep
+// wrong-path instructions out of EX meanwhile, nothing is admitted from ID
+// while EX holds a branch, jump or fence (control_shadow, from EX's own
+// registers): the cycle such an instruction leaves EX, EX takes a bubble and
+// ID holds. Cost: one cycle per branch/jump/fence, mispredicted or not.
+wire control_shadow = EX_pc_valid_out &
+                      (EX_is_br_out | EX_is_j_out | EX_fetch_invalid_out);
+reg        redirect_flush;
+reg        invalidate_r;
+reg [31:0] redirect_pc_r;
+always @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+        redirect_flush <= 1'b0;
+        invalidate_r   <= 1'b0;
+    end else begin
+        redirect_flush <= redirect_ex;
+        invalidate_r   <= fencei_flush;
+    end
+end
+always @(posedge clk)
+    redirect_pc_r <= control_mispredict ? control_next_pc : EX_pc_p4_out;
 
 // RAS speculative redirect -- see RAS.v's header comment for why this is
 // guaranteed mutually exclusive with redirect_flush firing the same cycle.
@@ -181,11 +205,9 @@ wire ras_clear, ras_hold, ras_predict_hit;
 // through ras_clear and RAS before it reaches the frontend's wide CE fanout
 // (that chain was the SoC's critical path).
 assign redirect_valid_o = redirect_flush | (EX_en & ~ras_hold & ras_predict_hit);
-assign redirect_pc_o    = redirect_flush
-    ? (control_mispredict ? control_next_pc : EX_pc_p4_out)
-    : ras_predict_pc;
+assign redirect_pc_o    = redirect_flush ? redirect_pc_r : ras_predict_pc;
 
-assign invalidate_o = fencei_flush;
+assign invalidate_o = invalidate_r;
 
 // fence.i redirects/invalidates the I-cache from EX, but the stored code may still
 // sit dirty in the D-cache: block I-cache refills until MEM's clean_all walk is done.
@@ -202,15 +224,36 @@ assign ifetch_hold_o = fencei_wait;
 
 // Never allocate/train JALR in the predictor or BTB. Its dynamic target is
 // resolved by the forwarded ALU operands in EX on every execution.
-assign resolve_valid_o     = control_resolved && !EX_is_jalr;
-assign resolve_is_branch_o = control_resolved && EX_is_br_out;
-assign resolve_is_jump_o   = control_resolved && EX_is_j_out && !EX_is_jalr;
-assign resolve_taken_o     = control_taken;
-assign resolve_pc_o        = EX_pc_out;
-assign resolve_target_o    = control_target;
+// Registered too (timing): the BTB learns one cycle later, which only
+// affects prediction, never correctness (EX verifies every prediction).
+reg        resolve_valid_r, resolve_is_branch_r, resolve_is_jump_r, resolve_taken_r;
+reg [31:0] resolve_pc_r, resolve_target_r;
+always @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+        resolve_valid_r <= 1'b0;
+        resolve_is_branch_r <= 1'b0;
+        resolve_is_jump_r <= 1'b0;
+    end else begin
+        resolve_valid_r     <= control_resolved && !EX_is_jalr;
+        resolve_is_branch_r <= control_resolved && EX_is_br_out;
+        resolve_is_jump_r   <= control_resolved && EX_is_j_out && !EX_is_jalr;
+    end
+end
+always @(posedge clk) begin
+    resolve_taken_r  <= control_taken;
+    resolve_pc_r     <= EX_pc_out;
+    resolve_target_r <= control_target;
+end
+assign resolve_valid_o     = resolve_valid_r;
+assign resolve_is_branch_o = resolve_is_branch_r;
+assign resolve_is_jump_o   = resolve_is_jump_r;
+assign resolve_taken_o     = resolve_taken_r;
+assign resolve_pc_o        = resolve_pc_r;
+assign resolve_target_o    = resolve_target_r;
 
 PipelineCtrl m_PipelineCtrl(
-    .redirect_flush (redirect_flush), .inst_rdy_i     (inst_rdy_i),
+    .redirect_flush (redirect_flush), .control_shadow (control_shadow),
+    .inst_rdy_i     (inst_rdy_i),
     .EX_done        (EX_done), .EX_has_result  (EX_has_result),
     .mem_busy_i     (mem_pending_now_or_soon), .mem_busy_reg_i (mem_busy),
     .mem_writeback_valid_i (mem_writeback_valid),

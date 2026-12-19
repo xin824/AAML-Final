@@ -322,3 +322,47 @@ make -C Platform/hw/tests/npu test
 - 資源：LUT 68.1%、slice 95.6%、BRAM 73.0%、DSP 96.7%。
 - 驗證：`make -C Platform/hw/tests/npu test` 93 項 PASS，每個工作的 cycles 和修改前完全相同。`make -C Platform/hw/tests/cpu test` 新增偏移 4 的 return（`jalr x0, 4(ra)`，呼叫後放一條應被跳過的指令），2000 個隨機程式 PASS。把新的偏移檢查拿掉後，測試在第 1 個程式就失敗。
 - 80 MHz（2025.2）：以上修正後，最差路徑變成 WB 轉送 → 分支比較 → 前端指令佇列，WNS −0.596 ns，823 條違規。要過 80 MHz，必須把分支重導向拆成兩拍。已實作並通過 CPU 隨機測試（2000 個程式），2024.1、75 MHz 下 WNS +0.119 ns，上板 5/5、76,504,328 cycles；但目前沒有收進 main。
+
+### 80 MHz 與 `[K][N]` 權重 4 bytes/cycle（2026-12-20）
+
+以 `c6a69fe` 為基準，全部用 Vivado 2024.1 build。
+
+**逐 job profile（`-DNPU_JOB_PROF`，75 MHz，test 0）**：FC 共 11.0M cycles，已接近 224 MAC/cycle 的計算下限。偏慢的是 `P·V`：6 個常數 attention 層的 `P·V`（M=1、N=64、K=125、8 heads）每個 66.2K cycles，2 個真 attention 層的 `P·V`（125×64×125、8 heads）每個 110K cycles。原因是 `P·V` 的 V 是 `[K][N]` layout，載入時走 byte 模式，每 cycle 只寫 1 byte。
+
+**修改：**
+- `[K][N]` W 每 cycle 4 bytes（`npu_dispatch.v`、`npu_gemm.v`）：W 起點、row stride、batch stride（多 batch 時）都是 4-byte 對齊時，AXI 讀取改用多 byte 模式。一個 32-bit word 是同一個 K 的 4 個相鄰欄，GEMM 新增 `w_spread` 輸入，把 4 個 bytes 各寫進 4 個 W bank 的同一個位址。片上排列不變，計算不變。未對齊的工作仍走 byte 模式。模型裡的 `P·V` 全部符合對齊條件，軟體不用改。
+- CPU 分支重導向改為暫存器（`Backend_top.v`、`PipelineCtrl.v`）：EX 算出的重導向晚一拍送到前端。分支、跳躍或 fence 在 EX 時，ID 不送新指令進 EX，所以錯誤路徑的指令不會執行。每個分支／跳躍／fence 多 1 cycle。BTB 的訓練也晚一拍，只影響預測，不影響正確性。
+- 80 MHz 的兩條違規路徑：dispatcher 的 W slab 寬度原本由 `n − w_slab` 減法算出（19 級邏輯），改成倒數計數器 `w_left`；D-cache 仲裁器 `replay_valid`（扇出 71）→ tag 查找 → FSM，改由一份專用的複本 `replay_addr` 選位址。
+- `PLATFORM_CLOCK_HZ` 75 → **80 MHz**。
+
+**Verilator**（`abi_test.cc` 新增 6 項：對齊的 `P·V`、`pv_one_row`，以及 N=125／512、K=64／125／2048、多 head、起點非 16-byte 對齊、row stride 不是 4 的倍數（走 byte 模式）的邊界工作）：
+
+| 工作 | 修改前 | 修改後 |
+| --- | ---: | ---: |
+| `P·V` 125×64×125、8 heads | 105,264 | 80,754 |
+| `P·V` 1×64×125、8 heads | 65,016 | 22,446 |
+| 9×125×64 | 10,062 | 4,644 |
+| 10×512×125、2 heads | 133,128 | 47,988 |
+| 8×125×2048 | 274,770 | 106,296 |
+
+未對齊的工作 cycles 不變。
+
+**Timing（Vivado 2024.1，80 MHz）**：
+
+| 版本 | WNS | TNS | WHS |
+| --- | ---: | ---: | ---: |
+| `c6a69fe` + 分支重導向 | −0.171 ns | −3.720 ns（32 條） | +0.014 ns |
+| **本版** | **+0.052 ns** | **0** | **+0.011 ns** |
+
+最差路徑是 CPU 的 EX → EX/MEM 結果暫存器（+0.052 ns）。資源：LUT 67.8%、slice 95.5%、BRAM 73.0%、DSP 96.7%。
+
+**上板（Arty A7，預設 `make run` 韌體）**：
+
+| bitstream | 時脈 | 5 筆推論總 cycles | UART 時間 | Golden |
+| --- | ---: | ---: | ---: | ---: |
+| `c6a69fe` | 75 MHz | 76,611,678 | 1,021 ms | 5/5 |
+| **本版** | **80 MHz** | **77,077,600** | **963 ms（−5.7%）** | **5/5** |
+
+- cycles 比 75 MHz 多 0.6%：`P·V` 省下的 cycles 被抵掉一部分。可能的原因是 MIG 的 DDR 時脈不變，每次 DDR 存取換算成 CPU cycles 變多（70→75 MHz 時也多了 0.9%），以及每個分支多 1 cycle。
+- 驗證：`make -C Platform/hw/tests/npu test` 99 項 PASS；`make -C Platform/hw/tests/cpu test SEEDS="1 1000"` 1000 個隨機程式 PASS。
+- 80 MHz 的 setup 餘量只有 +0.052 ns，之後任何 RTL 修改都要用 2024.1 重跑 build 確認。

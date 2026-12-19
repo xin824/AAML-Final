@@ -25,7 +25,7 @@ static inline uint32_t prof_now() {
   return v;
 }
 struct ProfShape { uint32_t m, n, k, b, count; uint64_t cycles; };
-static ProfShape g_prof[16];
+static ProfShape g_prof[32];
 static int g_prof_n;
 static void prof_add(const NpuDesc* d, uint32_t cyc) {
   const uint32_t* v = d->w;
@@ -34,7 +34,7 @@ static void prof_add(const NpuDesc* d, uint32_t cyc) {
     if (g_prof[i].m == v[NPU_D_M] && g_prof[i].n == v[NPU_D_N] &&
         g_prof[i].k == v[NPU_D_K] && g_prof[i].b == v[NPU_D_BATCH]) break;
   if (i == g_prof_n) {
-    if (g_prof_n == 16) return;
+    if (g_prof_n == 32) return;
     g_prof[i] = ProfShape{v[NPU_D_M], v[NPU_D_N], v[NPU_D_K], v[NPU_D_BATCH], 0, 0};
     ++g_prof_n;
   }

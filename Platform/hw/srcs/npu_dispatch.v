@@ -121,13 +121,20 @@ module npu_dispatch (
     // The dense path still supports arbitrary alignments and offsets.
     wire sparse_x_c = xs_c && k == 2048 && desc[16] == 128 && desc[17] == 0 &&
                       desc[2][1:0] == 0 && x_stride[1:0] == 0;
-    reg xs, sparse_x;
+    // Transposed W with every span word aligned (W address, row and batch
+    // strides multiples of 4; slab steps are powers of 2 >= 64): a returned
+    // word is 4 adjacent columns at one k, written to 4 column banks at once.
+    // Otherwise the span is taken one byte per cycle.
+    wire tw_multi_c = transposed_w && desc[3][1:0] == 0 && w_stride[1:0] == 0 &&
+                      (batches == 1 || w_bstride[1:0] == 0);
+    reg xs, sparse_x, tw_multi;
     always @(posedge clk) begin
         kw_log <= kw_log_c;
         slab_log <= slab_log_c;
         slab_cols <= 9'd1 << slab_log_c;
         xs <= xs_c;
         sparse_x <= sparse_x_c;
+        tw_multi <= tw_multi_c;
     end
     // LAYERNORM job: X/other/Y rows of n bytes, strides 10..12 (other stride 0
     // = one row for all), small tables at desc[5], big tables 13..19.
@@ -309,7 +316,7 @@ module npu_dispatch (
     reg [1:0] w_phase;
     reg x_run;
     reg [31:0] w_batch, x_batch;
-    reg [11:0] w_slab, w_row, x_slab, x_stripe, x_row;
+    reg [11:0] w_left, w_row, x_slab, x_stripe, x_row;
     reg [31:0] w_wb, w_slab_ptr, w_row_ptr, w_q_ptr;
     reg [31:0] x_xb, x_stripe_ptr, x_row_ptr, x_q_ptr;
     reg x_qnext;                   // X-stationary: the stripe's Qparams are next
@@ -317,8 +324,11 @@ module npu_dispatch (
     reg [31:0] w_loaded, x_loaded; // Fully written into a slot by the sink.
     reg [31:0] w_consumed, x_consumed;
 
-    wire [31:0] w_slab_left = n - {20'b0, w_slab};
-    wire [8:0] w_slab_n = w_slab_left > {23'b0, slab_cols} ? slab_cols : w_slab_left[8:0];
+    // W columns from the current slab on (N <= 2048), counted down per slab
+    // rather than N - slab: no 32-bit subtraction in front of the slab width
+    // and w_last_row on the generator's issue path (timing).
+    wire w_more = w_left > {3'b0, slab_cols};
+    wire [8:0] w_slab_n = w_more ? slab_cols : w_left[8:0];
     wire [31:0] slab_step = transposed_w ? {23'b0, slab_cols} : w_stride << slab_log;
     wire [11:0] w_slab_rows = xs ? m[11:0] : transposed_w ? k[11:0] : {3'b0, w_slab_n};
     wire w_last_row = w_row + 12'd1 == w_slab_rows;
@@ -429,9 +439,11 @@ module npu_dispatch (
     wire s_fire = sink_on && rd_out_valid && rd_out_ready;
     // X rows and untransposed W rows go to one bank at consecutive k: take
     // up to 4 bytes per cycle.  Transposed W spreads a span over the column
-    // banks and stays at one byte per cycle.
+    // banks: 4 bytes (columns) per cycle when its words are aligned
+    // (tw_multi), else one byte per cycle.
     assign rd_multi = ln_run || sm_run ||
-                      (sink_on && (s_type == TAG_X || (s_type == TAG_W && !transposed_w)));
+                      (sink_on && (s_type == TAG_X ||
+                                   (s_type == TAG_W && (!transposed_w || tw_multi))));
 
     // ------------------------------------------------------------ compute
     // Tiles are handed to the engine as soon as it is idle; the engine streams
@@ -516,6 +528,7 @@ module npu_dispatch (
         .w_col(ln_run ? {2'b0, ln_tw_col} : transposed_w ? s_idx[7:0] : s_row[7:0]),
         .w_k(ln_run ? ln_tw_k : transposed_w ? s_row[10:0] : s_idx[10:0]),
         .w_data(ln_run ? ln_tw_data : rd_pack), .w_cnt(ln_run ? ln_tw_cnt : rd_cnt),
+        .w_spread(!ln_run && transposed_w && tw_multi),
         .w_ready(w_ready),
         .q_valid(sink_on && s_type == TAG_Q && rd_out_valid && q_word == 2 && q_good),
         .q_slot(s_slot), .q_col(q_col), .q_bias(q_bias), .q_mult(q_mult),
@@ -691,15 +704,15 @@ module npu_dispatch (
                 end
                 WP_Q: begin
                     g_wseq <= g_wseq + 1;
-                    if (w_slab_left > {23'b0, slab_cols}) begin
-                        w_slab <= w_slab + {3'b0, slab_cols};
+                    if (w_more) begin
+                        w_left <= w_left - {3'b0, slab_cols};
                         w_slab_ptr <= w_slab_ptr + slab_step;
                         w_row_ptr <= w_slab_ptr + slab_step;
                         w_q_ptr <= w_q_ptr + {20'b0, slab_cols, 3'b0} + {21'b0, slab_cols, 2'b0};
                         w_phase <= WP_W;
                     end else if (w_batch + 1 != batches) begin
                         w_batch <= w_batch + 1;
-                        w_slab <= 0;
+                        w_left <= n[11:0];
                         w_wb <= w_wb + w_bstride;
                         w_slab_ptr <= w_wb + w_bstride;
                         w_row_ptr <= w_wb + w_bstride;
@@ -894,7 +907,7 @@ module npu_dispatch (
                         sm_start <= sm_mode;
                         ln_finished <= 1'b0;
                         w_phase <= ln_mode || sm_mode ? WP_DONE : WP_W;
-                        w_batch <= 0; w_slab <= 0; w_row <= 0;
+                        w_batch <= 0; w_left <= n[11:0]; w_row <= 0;
                         // X-stationary: the W walker loads the activations
                         // and the X walker the weight rows.
                         w_wb <= xs ? desc[2] : desc[3];

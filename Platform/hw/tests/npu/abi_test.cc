@@ -895,6 +895,39 @@ int main(int argc, char** argv) {
     Run(sim, pv, l, "pv, 8 heads, P row stride 128");
   }
   {
+    // Transposed W with aligned words (TFLM's V): 4 columns per cycle.
+    auto l = DefaultLayout(pv, true, 8);
+    l.w = kDdr + 0x40000;
+    l.x_stride = 125;
+    l.x_batch = 125 * 125;
+    Run(sim, pv, l, "pv, 8 heads, aligned V (4 columns per cycle)");
+  }
+  {
+    // Aligned transposed W edge shapes: a partial last word per row (N % 4),
+    // two W slabs (N > S = 256) with 2 heads, S = 64 (K = 2048) with a partial
+    // last slab, and an unaligned row stride with an aligned base (one byte
+    // per cycle).
+    struct Cut { int m, n, k, heads, w_stride; uint32_t w; };
+    for (const Cut cut : {Cut{9, 125, 64, 1, 128, 0x40000}, Cut{10, 512, 125, 2, 1024, 0x100000},
+                          Cut{8, 125, 2048, 1, 128, 0x100004}, Cut{7, 64, 125, 1, 66, 0x40000}}) {
+      Fixture f = pv;
+      f.name = "transposed W " + std::to_string(cut.m) + "x" + std::to_string(cut.n) + "x" +
+               std::to_string(cut.k) + ", " + std::to_string(cut.heads) + " head(s), W row stride " +
+               std::to_string(cut.w_stride);
+      f.m = cut.m;
+      f.n = cut.n;
+      f.k = cut.k;
+      f.x.resize(f.m * f.k);
+      f.w.resize(f.n * f.k);
+      for (size_t i = 0; i < f.x.size(); ++i) f.x[i] = int8_t((i * 2654435761u >> 13) % 255 - 127);
+      for (size_t i = 0; i < f.w.size(); ++i) f.w[i] = int8_t((i * 40503u + 7) % 253 - 126);
+      Layout l = DefaultLayout(f, true, cut.heads);  // heads > 1: W batch stride N
+      l.w = kDdr + cut.w;
+      l.w_stride = uint32_t(cut.w_stride);
+      Run(sim, f, l, f.name);
+    }
+  }
+  {
     // X-stationary FC (M >= 32): the activations sit in the W buffer, the
     // weight rows stream in stripes of 7 features. Edge shapes: M at the
     // threshold, one row more, M > 64 with K = 2048 (activations in both W
@@ -941,6 +974,11 @@ int main(int argc, char** argv) {
   }
   Run(sim, single_pv, DefaultLayout(single_pv, true, 8),
       "pv_one_row, 8 heads, X batch stride 0");
+  {
+    auto l = DefaultLayout(single_pv, true, 8);
+    l.w = kDdr + 0x40000;
+    Run(sim, single_pv, l, "pv_one_row, 8 heads, aligned V (4 columns per cycle)");
+  }
   std::cout << "B INFO max outstanding: " << sim.max_reads_in_flight << " read bursts, "
             << sim.max_writes_in_flight << " write bursts\n";
   Require(sim.max_reads_in_flight >= 2, "read bursts were never pipelined");

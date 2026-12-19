@@ -34,6 +34,9 @@ module npu_gemm (
     input  wire [10:0] w_k,
     input  wire [31:0] w_data,
     input  wire [2:0] w_cnt,
+    // 0: w_cnt bytes of column w_col for k = w_k, w_k+1, ...
+    // 1: w_cnt bytes of k = w_k for columns w_col, w_col+1, ... (w_col % 4 == 0)
+    input  wire w_spread,
     output wire w_ready,
 
     input  wire q_valid, q_slot,
@@ -172,7 +175,9 @@ module npu_gemm (
     // W: 16 banks of 4 byte lanes. Slab column c lives in bank c mod 16 at word
     // (c / 16) * 2^kw_log + k/4 of its slot, with byte k in lane
     // (k + 2 * c[4]) mod 4: in every cycle the 32 columns of a tile read 32
-    // different lanes (columns c and c + 16 two lanes apart).
+    // different lanes (columns c and c + 16 two lanes apart). A write takes
+    // up to 4 consecutive k of one column, or (w_spread, transposed W) one k
+    // of up to 4 consecutive columns from a multiple of 4 (4 banks).
     genvar r, c, l;
     reg [1:0] read_lane;
     always @(posedge clk) if (issue) read_lane <= k_index[1:0];
@@ -222,6 +227,12 @@ module npu_gemm (
         assign w_read[c + 16] = lane_data[lane_hi];
         wire [15:0] o = lk_idx[c / 4];
         wire w_en = ln_mode ? lk_en : feed;
+        localparam [3:0] BANK = c;
+        // Spread write: byte J of the word is column w_col + J (bank group
+        // BANK[3:2] = w_col[3:2]); all its columns share w_col[7:4], so one
+        // lane (off == 0) at one word takes it in each of the group's banks.
+        localparam [1:0] J = BANK[1:0];
+        wire spread_hit = w_col[3:2] == BANK[3:2] && {1'b0, J} < w_cnt;
         for (l = 0; l < 4; l = l + 1) begin : gen_lane
             localparam [1:0] LANE = l;
             (* ram_style = "block" *) reg [7:0] mem [0:4095];
@@ -229,10 +240,13 @@ module npu_gemm (
             wire [1:0] off = LANE - w_k[1:0] - {w_rot, 1'b0};
             wire [10:0] at = w_k + {9'b0, off};
             wire [11:0] w_at = ln_mode ? {o[15:13], o[10:2]} : {active_w_slot, lane_word[l]};
+            wire hit = w_spread ? spread_hit && off == 2'd0
+                                : w_col[3:0] == BANK && {1'b0, off} < w_cnt;
             assign lane_data[l] = read_data;
             always @(posedge clk) begin
-                if (w_valid && w_ready && w_col[3:0] == c && {1'b0, off} < w_cnt)
-                    mem[{w_slot, w_base | {2'b0, at[10:2]}}] <= w_data[8 * off +: 8];
+                if (w_valid && w_ready && hit)
+                    mem[{w_slot, w_base | {2'b0, at[10:2]}}] <=
+                        w_spread ? w_data[8 * J +: 8] : w_data[8 * off +: 8];
                 if (w_en) read_data <= mem[w_at];
             end
         end

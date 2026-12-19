@@ -15,6 +15,11 @@
 module PipelineCtrl(
     // ---- raw conditions ----
     input  wire redirect_flush,   // branch / jump / fence.i redirect, resolved in EX
+                                  // the cycle before (registered in Backend_top)
+    // EX holds a branch, jump or fence (registered bits only): admit nothing
+    // from ID this cycle, so the instruction after it never enters EX before
+    // the (registered) redirect has had a chance to squash it.
+    input  wire control_shadow,
     input  wire inst_rdy_i,       // the frontend FIFO has an instruction to pop
     input  wire EX_done,          // EX has finished its own work (or holds a bubble)
     input  wire EX_has_result,    // ...and it is a real instruction, not a bubble
@@ -129,7 +134,7 @@ assign EX_en    = ~EX_own_stall;
 // frontend buffer's clock enables in one cycle, the critical path of the
 // whole SoC (WNS -0.65 ns at 65 MHz once the NPU grew).
 wire mem_done = mem_busy_reg_i & mem_writeback_valid_i;
-wire admit_stall = EX_own_stall |
+wire admit_stall = EX_own_stall | control_shadow |
     (mem_busy_i & (buffer_valid_i | (ID_is_mem_op_i & ~mem_done) | ID_load_use_hazard_i));
 
 // EX_clear normally only squashes a wrong-path instruction after a redirect.
@@ -143,7 +148,7 @@ wire admit_stall = EX_own_stall |
 // still working on. Deliberately mirrors admit_stall's condition, not plain
 // mem_busy_i: EX must NOT bubble merely because mem is busy any more, since
 // an admitted independent instruction has to be free to keep computing.
-assign EX_clear = redirect_flush |
+assign EX_clear = redirect_flush | control_shadow |
     (mem_busy_i & (buffer_valid_i | (ID_is_mem_op_i & ~mem_done) | ID_load_use_hazard_i));
 
 // RAS-only clear: a pessimistic (never-less-restrictive) version of EX_clear
@@ -156,7 +161,8 @@ assign EX_clear = redirect_flush |
 // ID, which is never a call or return. Every term left is a plain registered
 // bit, which keeps RAS's clear/predict_valid_o/redirect_valid_o cone short
 // (it lands directly on the frontend instruction buffer's wide CE fanout).
-assign ras_hold_o  = mem_busy_i & (buffer_valid_i | ID_is_mem_op_i | ID_load_use_hazard_i);
+assign ras_hold_o  = control_shadow |
+                     (mem_busy_i & (buffer_valid_i | ID_is_mem_op_i | ID_load_use_hazard_i));
 assign ras_clear_o = redirect_flush | ras_hold_o;
 
 // ID_en must also assert on a flush for the usual reason: PipelineRegister's
