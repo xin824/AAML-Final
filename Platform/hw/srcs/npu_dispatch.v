@@ -113,6 +113,10 @@ module npu_dispatch (
     // W is read once (W-stationary reads X once per W slab).
     wire xs = !ln_mode && !sm_mode && per_column_q && !transposed_w && batches == 1 &&
               m >= 32;
+    // A centered activation is zero when its INT8 representation is -128.
+    // The dense path still supports arbitrary alignments and offsets.
+    wire sparse_x = xs && k == 2048 && desc[16] == 128 && desc[17] == 0 &&
+                    desc[2][1:0] == 0 && x_stride[1:0] == 0;
     // LAYERNORM job: X/other/Y rows of n bytes, strides 10..12 (other stride 0
     // = one row for all), small tables at desc[5], big tables 13..19.
     wire ln_mode = desc[1][2];
@@ -471,7 +475,7 @@ module npu_dispatch (
     wire inputs_loaded = x_loaded != c_xseq && w_loaded != c_wseq;
 
     npu_gemm engine (
-        .clk(clk), .rst_n(rst_n), .kw_log(kw_log),
+        .clk(clk), .rst_n(rst_n), .kw_log(kw_log), .sparse_x(sparse_x),
         .x_valid(s_fire && s_type == TAG_X), .x_slot(s_slot),
         .x_row(s_row[2:0]), .x_k(s_idx[10:0]), .x_data(rd_pack), .x_cnt(rd_cnt),
         .x_ready(x_ready),

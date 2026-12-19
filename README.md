@@ -70,6 +70,12 @@ Verification: outputs are bit-identical to the original model on the 5 public te
   jobs with M ≥ 32 run X-stationary: the activations are loaded once into the W buffer and
   the weight rows stream through, so every byte of X and W is read from DDR once. Same
   arithmetic and rounding; only the schedule changes (`DESIGN.md` §5).
+- **FFN2 activation zero skipping** builds a mask while loading each group of up to
+  32 tokens and skips a K position when all its activations represent zero.
+  At 65 MHz, the five public Golden tests passed in **83,028,815 cycles**, down
+  **10.84%** from the 7×32 baseline. Full-SoC post-route WNS was +0.178 ns and
+  WHS was +0.011 ns. See [design details](./DESIGN.md#ffn2-跳零) and
+  [measurements](./PROGRESS.md#ffn2-跳零2026-12-19).
 - **LayerNorm and softmax engines in the NPU** (`npu_ln.v`, `npu_softmax.v`): started by the
   same `START` instruction and 96-byte descriptor as a matrix job (`DESIGN.md` §1), using the
   NPU's existing 32-bit AXI master. Both compute exactly what the CPU kernels compute, from
@@ -84,7 +90,7 @@ Verification: outputs are bit-identical to the original model on the 5 public te
   the first completes (a registered signal) instead of on the D-cache's combinational tag hit
   (`PipelineCtrl.v`; one more cycle for back-to-back loads/stores, same results). A
   random-program test of the core is in `Platform/hw/tests/cpu` (`make -C
-  Platform/hw/tests/cpu test`). Post-route at 65 MHz: WNS +0.212 ns, WHS +0.008 ns.
+  Platform/hw/tests/cpu test`).
 - Optional per-op cycle profile: `make -C Platform/sw all BUILD_DIR=$PWD/Platform/build/sw APP_DEFINES=-DTFLM_OP_PROFILE`.
 
 ### Custom memory layout

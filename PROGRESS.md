@@ -263,3 +263,17 @@ make -C Platform/hw/tests/npu test
 - 驗證：
   - 上板：一筆推論的 38 個 FC 工作（3,142,146 bytes，含 X 常駐與一般模式）逐 byte 和 CPU 參考實作比對，0 個不同；NPU 壓力測試與「store 緊接 `START`」race 測試各 48/48；平台測試和之前相同。
   - host_sim 對原始模型 5 筆 public + 30 筆隨機輸入 BIT-EXACT。
+
+### FFN2 跳零（2026-12-19）
+
+以 `d40016e` 為基準。Arty A7 使用 65 MHz 和預設韌體，5 筆公開 Golden 全部通過。
+
+| 版本 | 5 筆推論總 cycles | Golden |
+| --- | ---: | ---: |
+| `d40016e`（7×32 PE） | 93,119,831 | 5/5 |
+| FFN2 跳零 | **83,028,815（−10.84%）** | **5/5** |
+
+- 整機 post-route WNS **+0.178 ns**、WHS **+0.011 ns**，0 條 timing 違規。全晶片 LUT 64.8%、slice 96.1%、BRAM 90.7%、DSP 96.7%。板上 UART 顯示五筆合計 1,277 ms。
+- NPU 載入 activation 時建立 32-token tile 的遮罩，跳過整組為零的 K 位置。韌體用 `x_offset=128` 把 FFN2 的 activation 中心化，Qparams 存原始 bias。條件與排程見 [DESIGN.md §5](./DESIGN.md#ffn2-跳零)。
+- 從 5 筆公開和 30 筆隨機輸入擷取 245 個完整尺寸的 FFN2 工作。約 72.0% 的 K 位置在其 32-token tile 中全為零。Verilator 平均每個工作從 697,116 降至 461,534 cycles（−33.79%），所有 INT8 輸出與 TFLM 參考逐 byte 相符。
+- `make -C Platform/hw/tests/npu test` 全部通過。新增全零 tile、非零尾端，以及下一筆工作遇到寫回反壓的測試。整合後的 host_sim 在 5 筆公開和 30 筆隨機輸入上也與原始模型逐位元一致。

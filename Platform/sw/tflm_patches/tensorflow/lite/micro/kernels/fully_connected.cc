@@ -79,6 +79,9 @@ TfLiteStatus PrepareNpu(TfLiteContext* context, const TfLiteTensor* input,
   TF_LITE_ENSURE(context, q != nullptr && d->desc != nullptr);
 
   const int32_t input_offset = -d->base.input_zero_point;
+  // Keep the input centered in hardware so a zero activation can be skipped.
+  const bool centered_ffn2 =
+      m >= 32 && k == 2048 && n_out == 512 && input_offset == 128;
   const int8_t* w = filter->data.int8;
   for (int n = 0; n < n_out; ++n) {
     int32_t wsum = 0;
@@ -86,7 +89,7 @@ TfLiteStatus PrepareNpu(TfLiteContext* context, const TfLiteTensor* input,
     const int32_t b = bias != nullptr ? bias->data.i32[n] : 0;
     // Same int32 wrap-around arithmetic as the reference accumulator.
     q[n].bias = static_cast<int32_t>(static_cast<uint32_t>(b) +
-                                     static_cast<uint32_t>(input_offset) *
+                                     static_cast<uint32_t>(centered_ffn2 ? 0 : input_offset) *
                                          static_cast<uint32_t>(wsum));
     q[n].mult = d->base.output_multiplier;
     q[n].shift = d->base.output_shift;
@@ -101,7 +104,7 @@ TfLiteStatus PrepareNpu(TfLiteContext* context, const TfLiteTensor* input,
   p.x_row_stride = k;
   p.w_row_stride = k;
   p.y_row_stride = n_out;
-  p.x_offset = 0;
+  p.x_offset = centered_ffn2 ? input_offset : 0;
   p.w_offset = 0;
   p.y_zero_point = d->base.output_zero_point;
   p.clamp_min = d->base.output_activation_min;

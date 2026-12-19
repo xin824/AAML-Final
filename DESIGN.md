@@ -74,7 +74,8 @@ FC 的 `batch_count=1`，不使用 batch stride。本模型 BMM 的 8 個 heads 
 
 ### 輸入 zero-point
 
-- **FC 由 C 在 Prepare 折入 bias。** FC 權重的 zero-point 是 0。定義 `input_offset = −input_zero_point`，則 `bias′[n] = bias[n] + input_offset × Σₖ W[n,k]`；沒有原始 bias 的話以 0 起算。C 用寬整數計算折入值，寫入 INT32 表。FC descriptor 的 `x_offset=w_offset=0`，A 跑有號 INT8 × INT8、INT32 累加，最後加一次 `bias′`，不重複扣 zero-point。
+- **一般 FC 由 C 在 Prepare 折入 bias。** FC 權重的 zero-point 是 0。定義 `input_offset = −input_zero_point`，則 `bias′[n] = bias[n] + input_offset × Σₖ W[n,k]`；沒有原始 bias 的話以 0 起算。C 用寬整數計算折入值，寫入 INT32 表。descriptor 的 `x_offset=w_offset=0`，A 跑有號 INT8 × INT8、INT32 累加，最後加一次 `bias′`，不重複扣 zero-point。
+- **支援跳零的 FFN2 在陣列入口中心化。** Prepare 對 `M ≥ 32、N = 512、K = 2048` 且輸入 zero-point 為 `−128` 的 FC 設定 `x_offset=128`，Qparams 填原始 bias。陣列使用 `(X + 128) × W` 累加，再加原始 bias。
 - **BMM 由 A 處理兩側 offset。** C 填 `x_offset=−x_zero_point`、`w_offset=−w_zero_point`，A 在陣列入口做有號 9-bit 中心化，再做 9-bit × 9-bit、INT32 累加。無效 K lanes 不參與累加；不能把中心化前的 byte 0 當作量化的零。
 
 ### Requant、output zero-point 與 clamp
@@ -83,7 +84,7 @@ FC 的 `batch_count=1`，不使用 batch stride。本模型 BMM 的 8 個 heads 
 
 A 依[模板的 MultiplyByQuantizedMultiplier](./tflite-micro/tensorflow/lite/kernels/internal/common.h#L253) 做 bit-exact double rounding：正 shift 先左移，再做 `SaturatingRoundingDoublingHighMul`，負 shift 在乘法後用 `RoundingDivideByPOT`。不能以一次 rounding 取代。順序固定為：
 
-`INT32 累加 → 加 bias′（BMM 為 0）→ requant → 加 y_zero_point → clamp → INT8`
+`INT32 累加 → 加 Qparams 的 bias（BMM 為 0）→ requant → 加 y_zero_point → clamp → INT8`
 
 一般 clamp 範圍是 `[-128,127]`；fused ReLU 令 `clamp_min=y_zero_point`、`clamp_max=127`。
 
@@ -91,7 +92,7 @@ A 依[模板的 MultiplyByQuantizedMultiplier](./tflite-micro/tensorflow/lite/ke
 
 - **FC weight 直接用模型裡的 `[N][K]` row-major。** 原始模型的固定權重隨 model blob 放在 [DDR 唯讀區](./Platform/sw/runtime/linker.ld#L25)，不是在 inference 時重排。雖然 blob 起點是 16-byte 對齊，原始 FC weight payload 的起點有些只有 4-byte 對齊（相對 blob 的 offset mod 16 為 4 或 12）。v1 不要求 16-byte 對齊、不重搬 weights。
 - **X 與 Y 是 INT8 row-major。** X 邏輯為 `[M][K]`，Y 為 `[M][N]`；FC 的 W 為 `[N][K]`，BMM 右矩陣依 layout flag。descriptor 的 row/batch stride 決定實際位址，不從矩陣尺寸推斷有 padding。INT8 tensor 的 base/stride 不要求 4-byte、16-byte 或 32-byte 對齊；B 使用對齊的 AXI word 取出有效 bytes，並用 `WSTRB` 寫部分 word，保留 Y 以外的 bytes。
-- **Qparams 每筆固定是三個 little-endian INT32：`{bias, mult, shift}`**，共 12 bytes，表起點需 4-byte 對齊。FC 每個輸出欄一筆（bias 欄存 `bias′`，mult/shift 重複同一組）；BMM 共用一筆 `{0, mult, shift}`。C 在 Prepare 寫到 DDR，descriptor 只帶表位址；參數不變時不需每次 inference 重建。NPU 載入後在片上跨 M 列重用，不為每個輸出讀一次 DDR。
+- **Qparams 每筆固定是三個 little-endian INT32：`{bias, mult, shift}`**，共 12 bytes，表起點需 4-byte 對齊。FC 每個輸出欄一筆，bias 依 §3 選用 `bias′` 或原始 bias，mult/shift 重複同一組。BMM 共用一筆 `{0, mult, shift}`。C 在 Prepare 寫到 DDR，descriptor 只帶表位址；參數不變時不需每次 inference 重建。NPU 載入後在片上跨 M 列重用，不為每個輸出讀一次 DDR。
 - **C 不配置額外 layout scratch。** FC 不需要；BMM 的 V 重排和 odd-stride 處理由 B 在載入時完成。片上為了 bank 排列而留的 padding 是 A/B 的本地儲存，不是 C 的 DDR scratch。
 
 ## 5. Tiling 由誰負責
@@ -117,6 +118,12 @@ A 依[模板的 MultiplyByQuantizedMultiplier](./tflite-micro/tensorflow/lite/ke
 **載入和輸出都與計算重疊。** B 的 W 與 X 載入是兩條獨立的命令流（共用讀取埠）：X 優先，X 兩個 slot 都滿時由 W 填空檔，所以下一個 W slab 在目前 slab 計算時就載入。每個 PE 在收到一個 tile 的最後一個 K 元素後，自己把累加結果存進結果暫存器，所以下一個 tile 緊接著送入陣列，不必等陣列排空；requant 與結果輸出和下一個 tile 的計算同時進行。只有在上一個 tile 的結果還沒全部送進 requant 管線時，下一個 tile 的最後一個 K 元素才會等待。B 依每個 tile 的 context 收結果，W slot（含 Qparams）在該 slab 最後一個 tile 的結果輸出完才釋放。
 
 C 不傳 PE 數量、slab 寬度或 BRAM 容量，也不按 tile 拆指令。上述數字是 A/B 的 v1 配置，不是 HW/SW ABI。
+
+### FFN2 跳零
+
+Dispatcher 對符合 `K=2048`、`x_offset=128`、`w_offset=0` 的 X 常駐工作檢查 X 起始位址與 row stride。兩者都是 4-byte 對齊時，NPU 啟用跳零。未對齊的工作使用一般排程，陣列仍依 descriptor 做中心化。
+
+[GEMM](./Platform/hw/srcs/npu_gemm.v) 載入 activation 時，對每組最多 32 個 token 的同一個 K 位置記錄是否出現任何非零值。第一個 token 初始化每個四值遮罩，後續 token 將遮罩 OR 進去。計算時跳過整組都是 `−128` 的 K 位置，保留首尾 K 來清累加器與送出結果。Requant 沿用現有管線。
 
 ## 6. Cache coherence：由 B 用硬體處理
 
@@ -149,6 +156,5 @@ walk 寫回失敗時，`STATUS` 回報 `ERROR`，原因碼 4。
 
 1. **V projection 與 `P·V` 片上融合。** 先做 C 精簡版的六個 P 已知、`M=1` 的運算：FC 算完一個 head 的 V 並做完自己的 requant，將其留在約 8 KiB 的片上 buffer，直接切換同一顆陣列算該 head 的 `P·V`，再處理下一個 head。V 不往返 DDR。
 2. **DDR 版的 V 重排移到 FC 寫回端。** B 先在片上收集同一 channel 的多個 token，再以 burst 寫成 `Vᵀ[head][channel][token]`。比較這條路徑和 v1 的載入端重排，不採逐 byte 跳位址寫 DDR。
-3. **FFN2 跳零。** 用 `量化值 == zero_point` 判定實數零；先量整塊可跳過的比例與 metadata／控制成本，不把 C 報告的逐元素稀疏率直接視為週期節省。
-4. **FFN 融合。** 將 FFN1 的 INT8 requant 和 fused ReLU 結果留在片上再交給 FFN2。省 DDR 中間寫讀，但不省略中間量化或 clamp。
-5. **常數 `P·V` 化成 reduction。** 只有同一個 `(head, query)` 的 P 在所有 tokens 上相同時，才能沿 K 累加中心化後的 V，再乘上中心化後的 P 常數；保留原本的 requant、rounding 和 clamp，不直接換成平均。
+3. **FFN 融合。** 將 FFN1 的 INT8 requant 和 fused ReLU 結果留在片上再交給 FFN2。省 DDR 中間寫讀，但不省略中間量化或 clamp。
+4. **常數 `P·V` 化成 reduction。** 只有同一個 `(head, query)` 的 P 在所有 tokens 上相同時，才能沿 K 累加中心化後的 V，再乘上中心化後的 P 常數；保留原本的 requant、rounding 和 clamp，不直接換成平均。

@@ -6,6 +6,7 @@
 #include "VNPU.h"
 #include "fixtures.h"
 
+#include <algorithm>
 #include <array>
 #include <cstring>
 #include <deque>
@@ -348,6 +349,7 @@ struct Layout {
   uint32_t x_batch = 0, w_batch = 0, y_batch = 0;
   int heads = 1;
   bool transposed_w = false;
+  bool centered_fc = false;
 };
 
 Layout DefaultLayout(const Fixture& f, bool transposed_w = false, int heads = 1) {
@@ -403,7 +405,7 @@ Job Stage(Sim& sim, const Fixture& f, const Layout& l, uint32_t seed = 1) {
       1, flags, l.x, l.w, l.y, l.q,
       uint32_t(f.m), uint32_t(f.n), uint32_t(f.k), uint32_t(l.heads),
       l.x_stride, l.w_stride, l.y_stride, l.x_batch, l.w_batch, l.y_batch,
-      uint32_t(f.fc ? 0 : f.x_offset), uint32_t(f.w_offset), uint32_t(f.zero_point),
+      uint32_t(f.fc && !l.centered_fc ? 0 : f.x_offset), uint32_t(f.w_offset), uint32_t(f.zero_point),
       uint32_t(f.clamp_min), uint32_t(f.clamp_max), 0, 0, 0};
   for (size_t i = 0; i < desc.size(); ++i) {
     sim.PutWord(l.desc + 4 * i, desc[i]);
@@ -443,7 +445,10 @@ Job Stage(Sim& sim, const Fixture& f, const Layout& l, uint32_t seed = 1) {
       first_y = out.y;
       for (size_t c = 0; c < out.qparams.size(); ++c) {
         const auto& q = out.qparams[c];
-        sim.PutWord(l.q + 12 * c, q.bias);
+        const int32_t bias = l.centered_fc
+                                 ? (f.original_bias.empty() ? 0 : f.original_bias[c])
+                                 : q.bias;
+        sim.PutWord(l.q + 12 * c, bias);
         sim.PutWord(l.q + 12 * c + 4, q.multiplier);
         sim.PutWord(l.q + 12 * c + 8, q.shift);
         for (int i = 0; i < 12; ++i) claim(l.q + 12 * c + i, 4);
@@ -1164,6 +1169,36 @@ int main(int argc, char** argv) {
   const auto recovery = Stage(sim, fc, fc_layout);
   Require(sim.Start() == kAccepted && sim.Wait() == kDone, "restart after errors");
   Check(sim, recovery, "FC restart after errors");
+  // A fully zero token tile still needs the bias/epilogue. The tail tile
+  // exercises isolated nonzero K positions, including the final K.
+  auto sparse_ffn2 = get("ffn2");
+  sparse_ffn2.m = 35;
+  sparse_ffn2.n = 64;
+  sparse_ffn2.x_offset = 128;
+  sparse_ffn2.w.resize(sparse_ffn2.n * sparse_ffn2.k);
+  sparse_ffn2.original_bias.resize(sparse_ffn2.n);
+  sparse_ffn2.x.assign(sparse_ffn2.m * sparse_ffn2.k, -128);
+  for (int row = 32; row < sparse_ffn2.m; ++row) {
+    const int base = row * sparse_ffn2.k;
+    for (int k = row; k < sparse_ffn2.k; k += 97)
+      sparse_ffn2.x[base + k] = 50;
+    sparse_ffn2.x[base + sparse_ffn2.k - 1] = 127;
+  }
+  auto sparse_layout = DefaultLayout(sparse_ffn2);
+  sparse_layout.x = kDdr + 0x1000;
+  sparse_layout.w = kDdr + 0x90003;
+  sparse_layout.centered_fc = true;
+  Run(sim, sparse_ffn2, sparse_layout, "sparse FFN2, all-zero tile and nonzero tail");
+
+  // Reuse the same mask RAM for a matrix with a different nonzero pattern.
+  std::fill(sparse_ffn2.x.begin(), sparse_ffn2.x.end(), -128);
+  for (int row = 0; row < 32; ++row) {
+    sparse_ffn2.x[row * sparse_ffn2.k + 1] = -10;
+    sparse_ffn2.x[row * sparse_ffn2.k + 1024] = 120;
+  }
+  sim.slow_writes = true;
+  Run(sim, sparse_ffn2, sparse_layout, "sparse FFN2, next job with write backpressure");
+
   std::cout << "B PASS START/STATUS, delayed B and coherence acks, invalid descriptors, "
                "read/write/coherence faults\n";
 }

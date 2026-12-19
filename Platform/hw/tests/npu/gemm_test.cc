@@ -25,6 +25,7 @@ class Bench {
   Vnpu_gemm dut;
 
   Bench() {
+    dut.sparse_x = 0;
     dut.rst_n = 0;
     Tick();
     Tick();

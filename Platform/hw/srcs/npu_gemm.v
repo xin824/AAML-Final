@@ -19,6 +19,7 @@
 module npu_gemm (
     input  wire clk, rst_n,
 
+    input  wire sparse_x,
     input  wire [3:0] kw_log,   // job constant: words per W column = 2^kw_log
 
     input  wire x_valid, x_slot,
@@ -123,8 +124,29 @@ module npu_gemm (
     // issued all its results to the output pipeline: from then on the PEs
     // overwrite their result registers with the new tile.
     wire accept_tile = tile_valid && tile_ready;
-    wire last_k = issue_k + 12'd1 == active_k;
-    wire issue = state == FEED && (!last_k || (!o_active && !cap_pending));
+    reg active_sparse;
+    (* ram_style = "distributed" *) reg [3:0] nonzero_mask [0:2047];
+    wire [10:0] mask_wr = {w_slot, w_col[5], w_k[10:2]};
+    wire [10:0] mask_rd = {active_w_slot, active_group[0], issue_k[10:2]};
+    wire [3:0] seen_bytes = {w_data[31:24] != 8'h80, w_data[23:16] != 8'h80,
+                             w_data[15:8] != 8'h80, w_data[7:0] != 8'h80};
+
+    // Store a union over the 32 tokens. The first token initializes the
+    // word, so back-to-back jobs do not reuse a previous tile's mask.
+    always @(posedge clk)
+        if (sparse_x && w_valid && w_ready)
+            nonzero_mask[mask_wr] <= seen_bytes |
+                                    (w_col[4:0] == 0 ? 4'd0 : nonzero_mask[mask_wr]);
+
+    // Keep the first and last K even for an all-zero tile. They initialize
+    // the accumulator and use the existing drain and result protocol.
+    wire [3:0] endpoints = {issue_k[10:2] == 9'd511, 2'b0, issue_k[10:2] == 0};
+    wire [3:0] k_mask = (nonzero_mask[mask_rd] | endpoints) & (4'hf << issue_k[1:0]);
+    wire [1:0] lane = k_mask[0] ? 2'd0 : k_mask[1] ? 2'd1 : k_mask[2] ? 2'd2 : 2'd3;
+    wire [11:0] k_index = active_sparse ? {issue_k[11:2], lane} : issue_k;
+    wire skip_word = active_sparse && k_mask == 0;
+    wire last_k = k_index + 12'd1 == active_k;
+    wire issue = state == FEED && !skip_word && (!last_k || (!o_active && !cap_pending));
     reg bram_valid, bram_first, bram_last;
     wire [7:0] x_read [0:ROWS-1];
     wire [7:0] w_read [0:COLS-1];
@@ -147,7 +169,7 @@ module npu_gemm (
     // different lanes (columns c and c + 16 two lanes apart).
     genvar r, c, l;
     reg [1:0] read_lane;
-    always @(posedge clk) if (issue) read_lane <= issue_k[1:0];
+    always @(posedge clk) if (issue) read_lane <= k_index[1:0];
     wire [15:0] lk_idx [0:3];
     assign lk_idx[0] = lk_idx0;
     assign lk_idx[1] = lk_idx1;
@@ -175,7 +197,7 @@ module npu_gemm (
                 if (x_valid && x_ready && x_row == r && {1'b0, off} < x_cnt)
                     mem[{x_slot, at[10:2]}] <= x_data[8 * off +: 8];
                 if (issue)
-                    read_data <= mem[{active_x_slot, issue_k[10:2]}];
+                    read_data <= mem[{active_x_slot, k_index[10:2]}];
             end
         end
     end
@@ -184,8 +206,8 @@ module npu_gemm (
     wire [10:0] lane_word [0:3];
     for (l = 0; l < 4; l = l + 1) begin : gen_lane_word
         localparam [1:0] LANE = l;
-        wire [1:0] d = LANE - issue_k[1:0];
-        assign lane_word[l] = (d[1] ? rd_base1 : rd_base0) | {2'b0, issue_k[10:2]};
+        wire [1:0] d = LANE - k_index[1:0];
+        assign lane_word[l] = (d[1] ? rd_base1 : rd_base0) | {2'b0, k_index[10:2]};
     end
     for (c = 0; c < 16; c = c + 1) begin : gen_w_bank
         wire [7:0] lane_data [0:3];
@@ -392,7 +414,7 @@ module npu_gemm (
             o_active <= 0;
         end else begin
             bram_valid <= issue;
-            bram_first <= issue && issue_k == 0;
+            bram_first <= issue && k_index == 0;
             bram_last <= issue && last_k;
             tile_done <= 0;
             if (ext_mode) begin
@@ -442,6 +464,7 @@ module npu_gemm (
                     active_w_slot <= tile_w_slot;
                     active_q_slot <= tile_q_slot;
                     active_swap <= tile_swap;
+                    active_sparse <= sparse_x;
                     active_group <= tile_group;
                     active_m <= tile_m;
                     active_n <= tile_n;
@@ -457,7 +480,9 @@ module npu_gemm (
                     issue_k <= 0;
                     state <= FEED;
                 end
-                FEED: if (issue) begin
+                FEED: if (skip_word) begin
+                    issue_k <= {issue_k[11:2] + 10'd1, 2'b0};
+                end else if (issue) begin
                     if (last_k) begin
                         cap_pending <= 1;
                         drain_left <= DRAIN[DRAIN_WIDTH-1:0];
@@ -471,7 +496,7 @@ module npu_gemm (
                         p_min <= clamp_min;
                         p_max <= clamp_max;
                         state <= IDLE;
-                    end else issue_k <= issue_k + 12'd1;
+                    end else issue_k <= k_index + 12'd1;
                 end
                 default: state <= IDLE;
             endcase
