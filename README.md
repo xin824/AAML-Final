@@ -43,6 +43,11 @@ never on input values, and are mathematically equivalent for any input:
    operands keep the `[token][head][d]` layout; the NPU reads/writes them in place with
    row stride `heads·d` and head (batch) stride `d` (descriptor strides, `DESIGN.md`).
    No TRANSPOSE or ADD op is left in the model.
+8. **Embedding GATHER → LayerNorm.** The word-embedding `GATHER(table, input_ids)` only
+   copies table rows and feeds just the first LayerNorm's residual ADD, with the table's
+   quantization. That LayerNorm now takes the `[30522,512]` table and the int32 ids
+   (input 14) and reads row `ids[r]` itself: on the NPU through per-row offsets
+   (`DESIGN.md` §1), on the CPU through a row pointer. No GATHER op is left in the model.
 
 Verification: outputs are bit-identical to the original model on the 5 public tests and
 30 random inputs (`host_sim`, see `Platform/sw/host_sim/README.md`).
@@ -135,6 +140,19 @@ Verification: outputs are bit-identical to the original model on the 5 public te
   13,086,301 to 12,954,011 cycles. With the same bitstream as above, the five public Golden
   tests passed in **65,394,713 cycles, 817 ms** (−1.0%). See
   [measurements](./PROGRESS.md#1-列-layernorm-改用-npu2026-12-20).
+- **Softmax rows overlapped, embedding GATHER read by the first LayerNorm** (`npu_softmax.v`,
+  `npu_ln.v`, `npu_dispatch.v`, `rewrite_model.cc`, `aaml_layernorm.cc`): the softmax engine
+  now has three rows in flight in four row buffers. While one row is written out, the next
+  row's exponentials are summed and its reciprocal computed, and later rows are loaded. Test
+  0's two 1000×125 softmax jobs take 273,139 cycles instead of 452,970. The word-embedding
+  GATHER is folded into the first LayerNorm (rewrite 8 above): the CPU writes one table
+  offset per row into the job's parameter block, and the NPU reads each row straight from
+  the `[30522,512]` table, checking every offset (`DESIGN.md` §1). The 64 KB copy the CPU
+  made for GATHER (about 312K cycles per inference) is gone. Two CPU paths then failed
+  timing and were shortened (CPU item below). The five public Golden tests passed in
+  **62,787,984 cycles, 784 ms** (−4.0%). Vivado 2024.1 at 80 MHz: post-route WNS
+  **+0.102 ns**, WHS **+0.011 ns**. See
+  [measurements](./PROGRESS.md#softmax-管線化與-gather-併入-layernorm2026-12-20).
 - **LayerNorm and softmax engines in the NPU** (`npu_ln.v`, `npu_softmax.v`): started by the
   same `START` instruction and 96-byte descriptor as a matrix job (`DESIGN.md` §1), using the
   NPU's existing 32-bit AXI master. Both compute exactly what the CPU kernels compute, from
@@ -154,6 +172,12 @@ Verification: outputs are bit-identical to the original model on the 5 public te
   80 MHz the EX redirect is registered (`Backend_top.v`): it reaches the frontend one cycle
   later, and while a branch, jump or fence is in EX nothing new enters EX (`PipelineCtrl.v`),
   so no wrong-path instruction executes; the branch predictor also learns one cycle later.
+  Two more shorten paths that failed at 80 MHz once the NPU grew: the ALU's shifter and
+  logic operations take operand B directly instead of through the subtract's negation, and
+  a subtract is one adder with a carry-in (`ALU.v`; the same results for every input and
+  ALU control); the D-cache's NPU range flush drops the clean lines in range one cycle after
+  it compares their addresses (`dcache_pro.v`, state `CL_INV`; one more cycle per set that
+  holds such a line).
   A random-program test of the core is in `Platform/hw/tests/cpu` (`make -C
   Platform/hw/tests/cpu test`).
 - Optional per-op cycle profile: `make -C Platform/sw all BUILD_DIR=$PWD/Platform/build/sw APP_DEFINES=-DTFLM_OP_PROFILE`.

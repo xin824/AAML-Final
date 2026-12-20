@@ -153,6 +153,7 @@ module dcache_pro(
 	parameter CL_WM = 8;        // fence.i walk: write that line to memory
 	parameter CL_WMEND = 9;     // fence.i walk: wait for the write response, then clear dirty
 	parameter CL_DONE = 10;     // fence.i walk: all sets clean
+	parameter CL_INV = 11;      // range flush: invalidate the clean in-range ways CL_SCAN found
 
     reg [3:0]cs, ns;
 
@@ -171,6 +172,14 @@ module dcache_pro(
 	// Range flush: clean lines in range are invalidated during the scan.
 	wire walk_cln0 = walk_range & vld_0 & ~dty_0 & walk_in0;
 	wire walk_cln1 = walk_range & vld_1 & ~dty_1 & walk_in1;
+	// CL_SCAN only registers which ways to drop; CL_INV writes the valid
+	// bits in the next cycle. Writing them in CL_SCAN itself put the tag read
+	// and both 27-bit range compares in front of the valid LUTRAM's write
+	// enable (the D-cache's worst path at 80 MHz).
+	reg [1:0] walk_cln_q;
+	always@(posedge clk)
+		if(cs == CL_SCAN)
+			walk_cln_q <= {walk_cln1, walk_cln0};
 	assign clean_done_o = (cs == CL_DONE);
 	assign walk_error_o = walk_err;
 
@@ -200,9 +209,11 @@ module dcache_pro(
 				walk_way <= ~walk_dty0;
 				walk_tag <= walk_dty0 ? tag_0 : tag_1;
 			end
-			else
+			else if(~(walk_cln0 | walk_cln1))
 				walk_idx <= walk_idx + 1;
 		end
+		else if(cs == CL_INV)
+			walk_idx <= walk_idx + 1;
 	end
     //reg skip_wb;
 	
@@ -285,6 +296,8 @@ module dcache_pro(
 			        end               
 			CL_SCAN:if(walk_dty0 | walk_dty1)
 						ns = CL_WM;
+					else if(walk_cln0 | walk_cln1)
+						ns = CL_INV;
 					else if(walk_idx == {IDX_W{1'b1}})
 						ns = CL_DONE;
 					else
@@ -297,6 +310,12 @@ module dcache_pro(
 						ns = CL_SCAN;
 					else
 						ns = CL_WMEND;
+			// No dirty way in range is left in this set (CL_SCAN found none),
+			// so after dropping the clean ones the walk moves on.
+			CL_INV: if(walk_idx == {IDX_W{1'b1}})
+						ns = CL_DONE;
+					else
+						ns = CL_SCAN;
 			CL_DONE: ns = IDLE;
 			default:ns = IDLE;
 		endcase
@@ -348,8 +367,7 @@ module dcache_pro(
 					end
 				    else if(rm_complete & ~rm_success)
 				        {exception_saf,exception_laf} = {hold_cpu_wr,~hold_cpu_wr};
-			CL_SCAN: if(~(walk_dty0 | walk_dty1))
-						wr_vld = {walk_cln1, walk_cln0}; // vld_i = 0: drop clean lines in range
+			CL_INV: wr_vld = walk_cln_q; // vld_i = 0: drop clean lines in range
 			CL_WMEND: if(wm_complete)begin   // clear dirty even on a failed write, so the walk always terminates
 						wr_dty = {walk_way, ~walk_way};
 						wr_vld = walk_range ? {walk_way, ~walk_way} : 2'b00;
@@ -412,7 +430,7 @@ module dcache_pro(
 			cache_mask = 0;
 			cache_mem_data_i = rm_data;
 			cache_cpu_data_i = 0;end	
-		else if(cs == CL_SCAN || cs == CL_WM || cs == CL_WMEND)begin
+		else if(cs == CL_SCAN || cs == CL_INV || cs == CL_WM || cs == CL_WMEND)begin
 			cache_tag_i = walk_tag;
 			cache_idx_i = walk_idx;
 			cache_ofs_i = 0;

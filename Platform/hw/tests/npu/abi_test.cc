@@ -33,7 +33,8 @@ constexpr uint32_t kLine = 32;
 constexpr uint32_t kAccepted = 0, kRejectBusy = 1, kBadArg = 2;
 constexpr uint32_t kIdle = 0, kBusy = 1, kDone = 2;
 constexpr uint32_t kBadDescriptor = 0x0103, kReadError = 0x0203, kWriteError = 0x0303,
-                   kCoherenceError = 0x0403, kLayerNormError = 0x0503;
+                   kCoherenceError = 0x0403, kLayerNormError = 0x0503,
+                   kGatherError = 0x0603;
 
 void Require(bool ok, const std::string& message) {
   if (!ok) throw std::runtime_error(message);
@@ -513,6 +514,10 @@ struct LnLayout {
   uint32_t x_stride = 512, o_stride = 512, y_stride = 512;  // o_stride 0: one row
   bool fused = true;
   int undefined_row = -1;  // this row's variance has rsqok = 0
+  // Gather (flags bit 5): X holds a table of `gather` rows (x_stride apart);
+  // row r of the job reads table row ids[r] (offset in the small block).
+  int gather = 0;
+  int bad_gather_row = -1;  // this row's offset is gather_max + 1
 };
 
 struct LnTables {
@@ -631,14 +636,28 @@ Job StageLn(Sim& sim, const LnLayout& l, LnTables& t, uint32_t seed) {
   // Rows: biased noise; every fourth row repeats the previous one (row caches).
   std::vector<uint8_t> x(l.rows * l.n), o(l.rows * l.n), y(l.rows * l.n);
   const bool one_other = l.o_stride == 0;
+  // Gather: table rows of biased noise; ids cover the last row, repeat every
+  // fourth row and otherwise pick any row (also out of order).
+  std::vector<uint8_t> tab(size_t(l.gather) * l.n);
+  std::vector<uint32_t> ids(l.rows);
+  for (int g = 0; g < l.gather; ++g) {
+    const int bx = int(rng() % 200) - 100;
+    for (int c = 0; c < l.n; ++c) {
+      tab[g * l.n + c] = uint8_t(std::clamp(bx + int(rng() % 41) - 20, -128, 127));
+      put(l.x + g * l.x_stride + c, tab[g * l.n + c], 2);
+    }
+  }
   for (int r = 0; r < l.rows; ++r) {
     const int bx = int(rng() % 200) - 100, bo = int(rng() % 200) - 100;
+    if (l.gather)
+      ids[r] = r == 1 ? uint32_t(l.gather - 1) : r % 4 == 3 ? ids[r - 1] : rng() % l.gather;
     for (int c = 0; c < l.n; ++c) {
-      x[r * l.n + c] = r % 4 == 3 ? x[(r - 1) * l.n + c]
+      x[r * l.n + c] = l.gather ? tab[ids[r] * l.n + c]
+                     : r % 4 == 3 ? x[(r - 1) * l.n + c]
                                   : uint8_t(std::clamp(bx + int(rng() % 41) - 20, -128, 127));
       o[r * l.n + c] = r % 4 == 3 || (one_other && r > 0) ? o[(r - 1) * l.n + c]
                                   : uint8_t(std::clamp(bo + int(rng() % 41) - 20, -128, 127));
-      put(l.x + r * l.x_stride + c, x[r * l.n + c], 2);
+      if (!l.gather) put(l.x + r * l.x_stride + c, x[r * l.n + c], 2);
       if (l.fused) put(l.o + r * l.o_stride + c, o[r * l.n + c], 3);
     }
   }
@@ -666,10 +685,11 @@ Job StageLn(Sim& sim, const LnLayout& l, LnTables& t, uint32_t seed) {
   }
 
   const uint32_t zp = uint32_t(uint8_t(t.zx)) | uint32_t(uint8_t(t.z7)) << 8;
+  const uint32_t gather_max = l.gather ? uint32_t(l.gather - 1) * l.x_stride : 0;
   const std::array<uint32_t, 24> desc{
-      1, 4u | (l.fused ? 8u : 0u), l.x, l.o, l.y, l.small, uint32_t(l.rows), uint32_t(l.n),
-      0, 0, l.x_stride, l.fused ? l.o_stride : 0, l.y_stride,
-      zp, 0, 0, 0, l.sqall, l.t127, l.t129, 0, 0, 0, 0};
+      1, 4u | (l.fused ? 8u : 0u) | (l.gather ? 32u : 0u), l.x, l.o, l.y, l.small,
+      uint32_t(l.rows), uint32_t(l.n), 0, 0, l.x_stride, l.fused ? l.o_stride : 0, l.y_stride,
+      zp, gather_max, 0, 0, l.sqall, l.t127, l.t129, 0, 0, 0, 0};
   for (size_t i = 0; i < desc.size(); ++i)
     for (int b = 0; b < 4; ++b) put(l.desc + 4 * i + b, uint8_t(desc[i] >> (8 * b)), 1);
   table(t.sqall, 65536, l.sqall, 8);
@@ -697,6 +717,14 @@ Job StageLn(Sim& sim, const LnLayout& l, LnTables& t, uint32_t seed) {
     words(t.x1, l.small + 10240);
     words(t.x2, l.small + 11264);
     words(t.xt, l.small + 12288);
+  }
+  if (l.gather) {  // region 13: off[r] (entries past the rows are never read)
+    std::vector<int32_t> off(256);
+    for (int i = 0; i < 256; ++i)
+      off[i] = int32_t(i == l.bad_gather_row ? gather_max + 1
+                       : i < l.rows          ? ids[i] * l.x_stride
+                                             : rng());
+    words(off, l.small + 13312);
   }
 
   Job job{sim.ddr, std::vector<uint8_t>(kDdrSize), l.y, 0, l.rows * l.n};
@@ -1136,6 +1164,16 @@ int main(int argc, char** argv) {
     l = LnLayout{};
     l.rows = 2;
     RunLn(sim, l, "ln fused, two rows", 63);
+    // Fused embedding GATHER: rows read table rows by offset.
+    l = LnLayout{};
+    l.gather = 100; l.rows = 125;
+    RunLn(sim, l, "ln gather, 125 rows from a 100-row table", 64);
+    l = LnLayout{};
+    l.gather = 60; l.rows = 40; l.x += 3; l.x_stride = 517; l.o_stride = 0;
+    RunLn(sim, l, "ln gather, unaligned table, odd stride, one other row", 65);
+    l = LnLayout{};
+    l.gather = 7; l.rows = 1;
+    RunLn(sim, l, "ln gather, one row", 66);
     sim.slow_writes = true;  // the output pipeline stalls on every segment
     RunLn(sim, LnLayout{}, "ln with a slow write channel", 28);
     l = LnLayout{};
@@ -1150,6 +1188,16 @@ int main(int argc, char** argv) {
     Require(sim.Start(l.desc) == kAccepted && sim.Wait() == kLayerNormError &&
                 sim.Status() == kLayerNormError, "undefined RSQRT not reported");
     RunLn(sim, LnLayout{}, "ln after an undefined-RSQRT error", 22);
+    for (const int bad_row : {0, 6}) {
+      l = LnLayout{};
+      l.gather = 50; l.rows = 12; l.bad_gather_row = bad_row;
+      StageLn(sim, l, t, 30 + bad_row);
+      Require(sim.Start(l.desc) == kAccepted && sim.Wait() == kGatherError &&
+                  sim.Status() == kGatherError, "bad gather offset not reported");
+    }
+    l = LnLayout{};
+    l.gather = 50; l.rows = 12;
+    RunLn(sim, l, "ln gather after a gather error", 37);
 
     // Dirty tables and rows in the CPU cache, stale Y lines (CPU view).
     l = LnLayout{};
@@ -1176,6 +1224,25 @@ int main(int argc, char** argv) {
       for (uint32_t i = 0; i < kDdrSize; ++i)
         Require(sim.writes[i] == 0, "rejected LN job wrote DDR");
     }
+    // Gather: unknown flag, gather without the residual ADD, a gather limit
+    // of 2^28 or past the end of DDR, and a limit without gather.
+    l = LnLayout{};
+    l.gather = 50; l.rows = 12;
+    const std::array<std::pair<int, uint32_t>, 5> bad_gather{{{1, 4u | 8u | 32u | 64u},
+        {1, 4u | 32u}, {14, 1u << 28}, {14, 0x0fffff00u}, {2, 0x6fffff00u}}};
+    for (const auto& [word, value] : bad_gather) {
+      StageLn(sim, l, t, 38);
+      sim.PutWord(l.desc + 4 * word, value);
+      Require(sim.Start(l.desc) == kAccepted && sim.Wait() == kBadDescriptor,
+              "bad gather LN descriptor word " + std::to_string(word) + " accepted");
+      for (uint32_t i = 0; i < kDdrSize; ++i)
+        Require(sim.writes[i] == 0, "rejected LN job wrote DDR");
+    }
+    l = LnLayout{};
+    StageLn(sim, l, t, 39);
+    sim.PutWord(l.desc + 4 * 14, 4);
+    Require(sim.Start(l.desc) == kAccepted && sim.Wait() == kBadDescriptor,
+            "LN gather limit without gather accepted");
     std::cout << "B PASS LN descriptor validation, undefined RSQRT, dirty cache, recovery\n";
 
     // Read / write faults in the engine's table loads and row output.

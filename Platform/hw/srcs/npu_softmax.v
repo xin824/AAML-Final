@@ -10,7 +10,12 @@
 //   r    = 1 / (2 d) by three Newton steps    (gemmlowp, Q0.31)
 //   out  = min(127, RoundingDivideByPOT(SRDHM(exp0[k[c]], r), 35 - h) - 128)
 // All multiplications run in the GEMM's requantization pipeline, which is
-// idle during a softmax job. The next row is loaded while one is computed.
+// idle during a softmax job. Three rows are in flight: while the output unit
+// issues row r one element per cycle, the sum unit adds up row r+1 and runs
+// its seven Newton multiplications (they go first, so each delays row r by
+// one cycle), and the loader fills a free buffer with a later row. The
+// pipeline returns results in order; a tag per request tells Newton results
+// from output bytes.
 module npu_softmax (
     input  wire clk, rst_n,
     input  wire start,              // one cycle; the job inputs hold until done
@@ -62,17 +67,17 @@ module npu_softmax (
     localparam [1:0] L_IDLE = 2'd0, L_TAB = 2'd1, L_WAIT = 2'd2, L_ROW = 2'd3;
     reg [1:0] l_state;
     reg [31:0] l_row, l_ptr;
-    reg l_buf;                      // row buffer being filled
+    reg [1:0] l_buf;                // row buffer being filled (of four)
     reg [15:0] l_pos;
-    reg [1:0] full;                 // row buffers holding a complete row
-    reg signed [7:0] row_max [0:1];
+    reg [3:0] full;                 // row buffers holding a complete row
+    reg signed [7:0] row_max [0:3];
     wire in_tab = l_state == L_TAB;
     assign rd_ready = in_tab || l_state == L_ROW;
     wire rd_fire = rd_valid && rd_ready;
     wire tab_fire = rd_fire && in_tab;
 
-    reg row_free;                   // the computed row's buffer is released
-    reg c_buf;                      // row buffer being computed
+    reg row_free;                   // free_buf's row has been issued
+    reg [1:0] free_buf;
 
     // exp0/exp_acc words arrive whole (tab_addr is word aligned). Tables are
     // single-port LUTRAMs: written while loading, read while computing.
@@ -109,7 +114,8 @@ module npu_softmax (
 
     // Row bytes after the lut, one beat per cycle: rotate onto the buffer's
     // byte lanes (lane = position mod 4) and keep the running maximum.
-    reg b_valid, b_last, b_buf;
+    reg b_valid, b_last;
+    reg [1:0] b_buf;
     reg [2:0] b_cnt;
     reg [7:0] b_pos;
     reg [31:0] b_y;
@@ -126,17 +132,23 @@ module npu_softmax (
                         b_pos[1:0] == 2'd1 ? {b_y[23:0], b_y[31:24]} :
                         b_pos[1:0] == 2'd2 ? {b_y[15:0], b_y[31:16]} :
                                              {b_y[7:0], b_y[31:8]};
-    reg [5:0] c_word;               // word of c_buf being read
-    wire [31:0] buf_q [0:1];
+    // Each buffer is read by one unit at a time: the sum unit (s_buf) or the
+    // output unit (o_buf), never both, and never while it is being filled.
+    reg [5:0] sum_word;             // word of s_buf being summed
+    reg [8:0] o_c;                  // elements of o_buf read so far
+    reg [1:0] s_buf, o_buf;
+    reg o_on;                       // the output unit is issuing o_buf
+    wire [31:0] buf_q [0:3];
     generate
-    for (g = 0; g < 2; g = g + 1) begin : gen_buf
+    for (g = 0; g < 4; g = g + 1) begin : gen_buf
         for (l = 0; l < 4; l = l + 1) begin : gen_lane
             localparam [1:0] L = l;
             wire [1:0] off = L - b_pos[1:0];
             wire [2:0] lane_sum = {1'b0, b_pos[1:0]} + {1'b0, off};
             (* ram_style = "distributed" *) reg [7:0] mem [0:63];
             wire we = b_valid && b_buf == g && {1'b0, off} < b_cnt;
-            wire [5:0] at = b_valid && b_buf == g ? b_pos[7:2] + {5'b0, lane_sum[2]} : c_word;
+            wire [5:0] at = b_valid && b_buf == g ? b_pos[7:2] + {5'b0, lane_sum[2]} :
+                            o_on && o_buf == g ? o_c[7:2] : sum_word;
             always @(posedge clk) if (we) mem[at] <= b_rot[8 * l +: 8];
             assign buf_q[g][8 * l +: 8] = mem[at];
         end
@@ -147,12 +159,12 @@ module npu_softmax (
         if (!rst_n || abort) begin
             l_state <= L_IDLE;
             rd_cmd_valid <= 1'b0;
-            full <= 2'b00;
+            full <= 4'b0000;
             b_valid <= 1'b0;
         end else begin
             if (rd_cmd_valid && rd_cmd_ready) rd_cmd_valid <= 1'b0;
             if (rd_fire) l_pos <= l_pos + {13'b0, rd_cnt};
-            if (row_free) full[!c_buf] <= 1'b0;      // c_buf has already moved on
+            if (row_free) full[free_buf] <= 1'b0;
 
             b_valid <= rd_fire && l_state == L_ROW;
             b_last <= rd_last;
@@ -172,7 +184,7 @@ module npu_softmax (
                 L_IDLE: if (start) begin
                     l_row <= 0;
                     l_ptr <= x_addr;
-                    l_buf <= 1'b0;
+                    l_buf <= 2'd0;
                     l_pos <= 0;
                     rd_cmd_valid <= 1'b1;
                     rd_cmd_addr <= tab_addr;
@@ -193,19 +205,21 @@ module npu_softmax (
                 L_ROW: if (rd_fire && rd_last) begin
                     l_row <= l_row + 1;
                     l_ptr <= l_ptr + x_stride;
-                    l_buf <= !l_buf;
+                    l_buf <= l_buf + 2'd1;
                     l_state <= L_WAIT;
                 end
             endcase
         end
     end
 
-    // -------------------------------------------------------------- compute
-    localparam [2:0] C_IDLE = 3'd0, C_SUM = 3'd1, C_NORM = 3'd2, C_NEWTON = 3'd3,
-                     C_OUT = 3'd4, C_LAST = 3'd5;
-    reg [2:0] c_state;
-    reg [31:0] c_row;
-    wire signed [7:0] c_max = row_max[c_buf];
+    // ------------------------------------------------------------ sum unit
+    // Per row: wait for the buffer, sum exp_acc over it, normalise, run the
+    // Newton steps, then hold the reciprocal until the output unit takes it.
+    localparam [2:0] S_IDLE = 3'd0, S_WAIT = 3'd1, S_SUM = 3'd2, S_NORM = 3'd3,
+                     S_NEWTON = 3'd4, S_HOLD = 3'd5;
+    reg [2:0] s_state;
+    reg [31:0] s_row;
+    wire signed [7:0] s_max = row_max[s_buf];
     wire [7:0] last_elem = n[7:0] - 8'd1;       // n = 256 wraps to 255
     wire [5:0] last_word = last_elem[7:2];
 
@@ -215,7 +229,7 @@ module npu_softmax (
     reg [79:0] s2_e;
     reg [31:0] sum;                 // then normalised: MSB set
     reg [4:0] lz;                   // leading zeros of the sum
-    wire s_last = c_word == last_word;
+    wire s_last = sum_word == last_word;
     wire [3:0] last_mask = n[1:0] == 2'd0 ? 4'b1111 : n[1:0] == 2'd1 ? 4'b0001 :
                            n[1:0] == 2'd2 ? 4'b0011 : 4'b0111;
     integer i;
@@ -237,26 +251,43 @@ module npu_softmax (
         end
     endfunction
 
-    // Output: element -> k -> exp0 * r.
-    reg [8:0] o_c;                  // elements read from the buffer
+    // --------------------------------------------------------- output unit
+    // Element -> k -> exp0 * r, one per cycle unless a Newton step goes first.
+    reg [31:0] o_row;
+    reg signed [31:0] r_out;        // reciprocal and leading zeros of that row
+    reg [4:0] lz_out;
     reg k_v;                        // k0 holds an element's index
-    reg [8:0] o_got;                // results packed
+    wire nw_req = s_state == S_NEWTON && !nw_sent;
+    wire k_adv = !k_v || (rq_ready && !nw_req);
+    wire [1:0] o_lane = o_c[1:0];
+    wire [7:0] o_byte = buf_q[o_buf][8 * o_lane +: 8];
+
+    assign rq_valid = nw_req || k_v;
+    assign rq_a = nw_req ? (nw_step == 0 || nw_step[0] ? nw_d : nw_x) : {1'b0, exp0_q};
+    assign rq_b = nw_req ? (nw_step == 0 ? -32'sd1010580540 : nw_step[0] ? nw_x : nw_u) : r_out;
+    assign rq_shift = nw_req ? 5'd0 : 5'd3 - lz_out;  // 35 - lz mod 32 (lz >= 4)
+    wire rq_fire = rq_valid && rq_ready;
+
+    // Tags of the requests in the pipeline (it holds at most 7): 1 = Newton.
+    // A result while none is outstanding is left over from an aborted job
+    // (the pipeline keeps it while the dispatcher drains) and is dropped; it
+    // leaves within 7 cycles of the next start, long before the table block
+    // has loaded and the first request is sent.
+    reg [7:0] tags;
+    reg [2:0] t_wr, t_rd;
+    reg [3:0] t_cnt;
+    wire head_nw = tags[t_rd];
+    wire mine = t_cnt != 4'd0;
+
+    // Collected output bytes, in order; a row's last byte ends a segment.
+    reg [8:0] o_got;                // bytes of the current output row
     reg [3:0] fill;
     reg [127:0] sbuf;
-    reg [31:0] yp, sbase;
-    reg collect;                    // results in the pipeline are output bytes
-    wire k_adv = !k_v || rq_ready;
-    wire [1:0] o_lane = o_c[1:0];
-    wire [7:0] o_byte = buf_q[c_buf][8 * o_lane +: 8];
-
-    wire in_newton = c_state == C_NEWTON;
-    assign rq_valid = in_newton ? !nw_sent : k_v;
-    assign rq_a = in_newton ? (nw_step == 0 || nw_step[0] ? nw_d : nw_x) : {1'b0, exp0_q};
-    assign rq_b = in_newton ? (nw_step == 0 ? -32'sd1010580540 : nw_step[0] ? nw_x : nw_u) : nw_x;
-    assign rq_shift = in_newton ? 5'd0 : 5'd3 - lz;   // 35 - lz mod 32 (lz >= 4)
-
+    reg [31:0] y_row, sbase;
+    wire res_nw = rq_out_valid && mine && head_nw;
+    wire res_out = rq_out_valid && mine && !head_nw;
     wire got_last = o_got + 9'd1 == n[8:0];
-    wire emit = collect && rq_out_valid && (fill == 4'd15 || got_last);
+    wire emit = res_out && (fill == 4'd15 || got_last);
     assign rq_out_ready = !(emit && seg_valid && !seg_ready);
     wire out_fire = rq_out_valid && rq_out_ready;
     reg [127:0] sbuf_next;
@@ -265,27 +296,35 @@ module npu_softmax (
         sbuf_next[8 * fill +: 8] = rq_out_byte;
     end
 
-    always @* c_word = c_state == C_SUM ? sum_word : o_c[7:2];
-    reg [5:0] sum_word;
-
-    assign idle = l_state == L_IDLE && c_state == C_IDLE && !b_valid;
+    reg running;
+    assign idle = l_state == L_IDLE && !running && !b_valid;
     always @(posedge clk) begin
         done <= 1'b0;
         row_free <= 1'b0;
         if (!rst_n || abort) begin
-            c_state <= C_IDLE;
+            running <= 1'b0;
+            s_state <= S_IDLE;
+            o_on <= 1'b0;
             seg_valid <= 1'b0;
             s_on <= 1'b0; s1_v <= 1'b0; s2_v <= 1'b0;
             k_v <= 1'b0;
-            collect <= 1'b0;
+            t_wr <= 0; t_rd <= 0; t_cnt <= 0;
         end else begin
             if (seg_valid && seg_ready) seg_valid <= 1'b0;
+
+            // ---------------- tags
+            if (rq_fire) begin
+                tags[t_wr] <= nw_req;
+                t_wr <= t_wr + 3'd1;
+            end
+            if (out_fire && mine) t_rd <= t_rd + 3'd1;
+            t_cnt <= t_cnt + {3'b0, rq_fire} - {3'b0, out_fire && mine};
 
             // ---------------- row sum
             s1_v <= s_on;
             s1_mask <= s_last ? last_mask : 4'b1111;
             for (i = 0; i < 4; i = i + 1)
-                s1_k[8 * i +: 8] <= c_max - buf_q[c_buf][8 * i +: 8];
+                s1_k[8 * i +: 8] <= s_max - buf_q[s_buf][8 * i +: 8];
             s2_v <= s1_v;
             for (i = 0; i < 4; i = i + 1)
                 s2_e[20 * i +: 20] <= s1_mask[i] ? acc_q[20 * i +: 20] : 20'd0;
@@ -293,7 +332,7 @@ module npu_softmax (
                              {12'b0, s2_e[59:40]} + {12'b0, s2_e[79:60]};
 
             // ---------------- output bytes
-            if (collect && out_fire) begin
+            if (res_out && out_fire) begin
                 sbuf <= sbuf_next;
                 fill <= fill + 4'd1;
                 o_got <= o_got + 9'd1;
@@ -305,44 +344,48 @@ module npu_softmax (
                     sbase <= sbase + 32'd16;
                     fill <= 4'd0;
                 end
-                if (got_last) collect <= 1'b0;
+                if (got_last) begin
+                    o_got <= 0;
+                    y_row <= y_row + y_stride;
+                    sbase <= y_row + y_stride;
+                end
             end
 
-            case (c_state)
-                C_IDLE: if (start) begin
-                    c_row <= 0;
-                    c_buf <= 1'b0;
-                    yp <= y_addr;
-                    s_on <= 1'b0;
-                    sum <= 0;
-                    sum_word <= 0;
-                    lz <= 0;
-                    c_state <= C_SUM;
+            // ---------------- sum unit
+            case (s_state)
+                S_IDLE: if (start) begin
+                    s_row <= 0;
+                    s_buf <= 2'd0;
+                    s_state <= S_WAIT;
                 end
-                C_SUM: if (!s_on && sum_word == 0) begin
-                    if (full[c_buf]) s_on <= 1'b1;
-                end else if (s_on) begin
+                S_WAIT: if (s_row == rows) s_state <= S_IDLE;
+                    else if (full[s_buf]) begin
+                        s_on <= 1'b1;
+                        sum_word <= 0;
+                        sum <= 0;
+                        lz <= 0;
+                        s_state <= S_SUM;
+                    end
+                S_SUM: begin
                     sum_word <= sum_word + 6'd1;
                     if (s_last) begin
                         s_on <= 1'b0;
-                        c_state <= C_NORM;
+                        s_state <= S_NORM;
                     end
                 end
-                C_NORM: if (!s1_v && !s2_v) begin
+                S_NORM: if (!s1_v && !s2_v) begin
                     if (sum[31] || lz == 5'd31) begin
-                        if (!collect) begin         // pipeline free of outputs
-                            nw_step <= 0;
-                            nw_sent <= 1'b0;
-                            c_state <= C_NEWTON;
-                        end
+                        nw_step <= 0;
+                        nw_sent <= 1'b0;
+                        s_state <= S_NEWTON;
                     end else begin
                         sum <= sum << 1;
                         lz <= lz + 5'd1;
                     end
                 end
-                C_NEWTON: begin
-                    if (rq_valid && rq_ready) nw_sent <= 1'b1;
-                    if (nw_sent && rq_out_valid) begin
+                S_NEWTON: begin
+                    if (rq_fire && nw_req) nw_sent <= 1'b1;
+                    if (res_nw) begin               // always taken (no emit)
                         nw_sent <= 1'b0;
                         nw_step <= nw_step + 3'd1;
                         if (nw_step == 0) nw_x <= 32'sd1515870810 + nw_r;
@@ -350,36 +393,49 @@ module npu_softmax (
                         else if (nw_step != 6) nw_x <= nw_x + satshl(nw_r, 1'b1);
                         else begin
                             nw_x <= satshl(nw_x + satshl(nw_r, 1'b1), 1'b0);
-                            o_c <= 0;
-                            o_got <= 0;
-                            fill <= 0;
-                            sbase <= yp;
-                            collect <= 1'b1;
-                            c_state <= C_OUT;
+                            s_state <= S_HOLD;
                         end
                     end
                 end
-                C_OUT: if (k_adv) begin
-                    k_v <= o_c != n[8:0];
-                    k0 <= c_max - o_byte;
-                    if (o_c != n[8:0]) o_c <= o_c + 9'd1;
-                    else begin                      // last element issued
-                        row_free <= 1'b1;
-                        c_row <= c_row + 1;
-                        c_buf <= !c_buf;
-                        yp <= yp + y_stride;
-                        sum <= 0;
-                        sum_word <= 0;
-                        lz <= 0;
-                        c_state <= c_row + 1 == rows ? C_LAST : C_SUM;
-                    end
+                S_HOLD: if (!o_on && !k_v) begin    // the output unit takes it
+                    o_on <= 1'b1;
+                    o_c <= 0;
+                    r_out <= nw_x;
+                    lz_out <= lz;
+                    s_row <= s_row + 1;
+                    s_buf <= s_buf + 2'd1;
+                    s_state <= S_WAIT;
                 end
-                C_LAST: if (!collect && !seg_valid) begin
-                    done <= 1'b1;
-                    c_state <= C_IDLE;
-                end
-                default: c_state <= C_IDLE;
+                default: s_state <= S_IDLE;
             endcase
+
+            // ---------------- output unit
+            if (start) begin
+                running <= 1'b1;
+                o_row <= 0;
+                o_buf <= 2'd0;
+                o_got <= 0;
+                fill <= 0;
+                y_row <= y_addr;
+                sbase <= y_addr;
+            end
+            if (o_on && k_adv) begin
+                k_v <= o_c != n[8:0];
+                k0 <= row_max[o_buf] - o_byte;
+                if (o_c != n[8:0]) o_c <= o_c + 9'd1;
+                else begin                          // last element issued
+                    o_on <= 1'b0;
+                    row_free <= 1'b1;
+                    free_buf <= o_buf;
+                    o_row <= o_row + 1;
+                    o_buf <= o_buf + 2'd1;
+                end
+            end
+            if (running && !start && !o_on && !k_v && o_row == rows && t_cnt == 0 &&
+                !seg_valid) begin
+                running <= 1'b0;
+                done <= 1'b1;
+            end
         end
     end
 endmodule

@@ -106,16 +106,19 @@ int threshold_index(const int32_t* thr, int32_t sum) {
 
 uint32_t npu_sw_layernorm(const uint32_t* v) {
   const bool fused = v[NPU_D_FLAGS] & NPU_FLAG_LN_ADD;
+  const bool gather = v[NPU_D_FLAGS] & NPU_FLAG_LN_GATHER;
+  const uint32_t gather_max = v[NPU_LN_D_GATHER_MAX];
   const int32_t rows = (int32_t)v[NPU_D_M], n = (int32_t)v[NPU_D_N];
   const int64_t xs = (int32_t)v[NPU_D_X_ROW_STRIDE];
   const int64_t os = (int32_t)v[NPU_LN_D_OTHER_STRIDE];
   const int64_t ys = (int32_t)v[NPU_D_Y_ROW_STRIDE];
   if (v[NPU_D_VERSION] != NPU_DESC_VERSION ||
-      (v[NPU_D_FLAGS] & ~(NPU_FLAG_LAYERNORM | NPU_FLAG_LN_ADD)) || rows < 1 ||
+      (v[NPU_D_FLAGS] & ~(NPU_FLAG_LAYERNORM | NPU_FLAG_LN_ADD | NPU_FLAG_LN_GATHER)) ||
+      (gather && (!fused || (gather_max >> 28))) || (!gather && gather_max) || rows < 1 ||
       rows > 125 || n < 1 || n > 512 || v[NPU_D_K] != 0 || v[NPU_D_BATCH] != 0 ||
       xs < n || ys < n || (os != 0 && os < n) || (v[NPU_LN_D_MUL_ZP] >> 16))
     return NPU_ERR_BAD_DESC;
-  for (int i = 14; i < NPU_LN_D_SQ_ADDR; ++i)
+  for (int i = 15; i < NPU_LN_D_SQ_ADDR; ++i)
     if (v[i]) return NPU_ERR_BAD_DESC;
   for (int i = 20; i < NPU_DESC_WORDS; ++i)
     if (v[i]) return NPU_ERR_BAD_DESC;
@@ -140,9 +143,11 @@ uint32_t npu_sw_layernorm(const uint32_t* v) {
     const int32_t* t1 = i32(sm1);
     return npu_ln_quant(t1 + 512, (int32_t)((uint32_t)t1[a] + (uint32_t)t1[256 + b]), 30);
   };
+  const uint32_t* goff = reinterpret_cast<const uint32_t*>(small + NPU_LN_SM_GO);
   static int8_t x[512];
   for (int32_t r = 0; r < rows; ++r) {
-    const int8_t* xr = at(X, r * xs);
+    if (gather && goff[r] > gather_max) return NPU_ERR_GATHER;
+    const int8_t* xr = gather ? at(X, goff[r]) : at(X, r * xs);
     const int8_t* orow = fused ? at(O, r * os) : nullptr;
     int8_t* yr = const_cast<int8_t*>(at(Y, r * ys));
     int32_t sum = 0, sum2 = 0;

@@ -460,3 +460,49 @@ test 0 逐 job（`-DNPU_JOB_PROF`，同一種工作的 cycles 加總）：
   - host_sim 用原始模型跑 5 筆 public 和 30 筆隨機輸入，BIT-EXACT（70 個值 0 個不同），每次推論的 NPU 工作從 65 個增為 67 個。
   - `make -C Platform/hw/tests/npu test` 103 項 PASS，新增 4 項 1 列、2 列的 LayerNorm 測試（含 other 只有一列、不含殘差 ADD）。
   - 上板 5/5 PASS。
+
+### softmax 管線化與 GATHER 併入 LayerNorm（2026-12-20）
+
+以 `5738df6`（1 列 LayerNorm，817 ms）為基準，用 Vivado 2024.1 build、同一塊板子。
+
+**softmax。** 原本一次只處理一列：讀入並求最大值、加總 exp、算倒數（Newton）、輸出依序進行。現在三列同時在途、共四個列緩衝：輸出單元寫第 r 列時，求和單元處理第 r+1 列，載入端讀後面的列。Newton 的乘法和輸出共用 GEMM 的 requant 管線，每個請求附 tag 區分結果。Verilator 中 1000×125 的工作從 228,588 降到 135,192 cycles。
+
+**GATHER。** test 0 的 op profile 中，word-embedding GATHER 在 CPU 上花 311,720 cycles：它把 125 列、共 64 KB 的 embedding 複製到 arena，每條 cache line 都會 miss。
+
+- model rewrite 把它併入第一個 LayerNorm，這個 LayerNorm 改吃 `[30522,512]` 的表和 int32 ids。模型中不再有 GATHER op。
+- CPU 在 Eval 檢查每個 id，並把 `ids[r]×512` 寫進參數區最後 1 KB（gather 時參數區為 14,336 bytes）。NPU 依 offset 從表讀每一列，並檢查每個 offset 不超過 descriptor 的 `gather_max`，超出時回報 `0x0603`。
+- CPU fallback 也是依 id 直接讀表的列。
+- 只有 LayerNorm descriptor 有變動（`DESIGN.md` §1）。
+
+**時序。** 第一次 build WNS −0.173 ns，5 個失敗端點都在 CPU。NPU 只多約 650 個 LUT，但 slice 從 94.4% 升到 95.9%，兩條原本就很緊的 CPU 路徑因此超過時限：
+
+- D-cache 的 NPU range flush 掃描，在同一個 cycle 內讀 tag、做兩個 27 位元範圍比較，再寫 valid LUTRAM 的寫入致能。現在先把結果存進暫存器，下一個 cycle（`CL_INV`）才清除，只有含範圍內乾淨 line 的 set 會多 1 個 cycle。
+- EX 段 forwarding → ALU → 結果：移位量和 AND/OR/XOR 原本也經過減法用的 32 位元取負數進位鏈，現在直接用運算元 B。減法改成單一條進位鏈的 `A + ~B + 1`。
+
+修正後 WNS +0.102 ns。
+
+| 版本 | WNS | WHS | 5 筆推論總 cycles | UART 時間 | test 0 cycles | softmax ×2 | LN0 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `5738df6` | +0.021 ns | +0.013 ns | 65,394,713 | 817 ms | 12,954,011 | 452,970 | 99,394 |
+| **本版** | **+0.102 ns** | **+0.011 ns** | **62,787,984** | **784 ms（−4.0%）** | **12,477,983（−476,028）** | **273,139（−39.7%）** | **89,179** |
+
+- test 0 的 CPU 端時間（總 cycles 減去 NPU 工作）從 452,577 降到 141,051，少了 311,526，就是 GATHER。
+- NPU 工作共少 164,502：
+  - softmax −179,831
+  - LN0 −10,215
+  - FFN2 +25,175，從 2,496,096 變為 2,521,271。V3 時也是 2,518,010，應是模型變動後 DDR 配置改變所致。
+- LN0 變快應是因為 GATHER 不再把 64 KB 寫進 cache。以前 LN0 開始時的 clean walk 要寫回約 1,024 條 dirty line（32 KB），現在沒有。LN0 仍比其他 LN（約 73K）慢約 16K，原因還沒查。
+- 驗證：
+  - host_sim 用原始模型跑 5 筆 public 和 30 筆隨機輸入，BIT-EXACT（70 個值 0 個不同），每次推論 67 個 NPU 工作。強制 LayerNorm 走 CPU（`-DAAML_LN_NPU=0`）也 BIT-EXACT。`make model` 產生新模型時也會自動做同樣的比對。
+  - `make -C Platform/hw/tests/npu test` 107 項 PASS。新增的 gather 測試涵蓋：
+    - 從 100 列的表取 125 列
+    - 表沒有對齊、stride 為奇數
+    - 只有 1 列
+    - offset 超出範圍時回報 `0x0603`，之後的工作仍能正常執行
+    - 錯誤的 gather descriptor
+  - CPU 修正：
+    - 新舊 `ALU_top` 對所有 ALU 控制碼比對 3,200 萬組輸入，0 個不同。
+    - `make -C Platform/hw/tests/cpu test` 300 個隨機程式 PASS。
+    - D-cache 一致性測試 PASS。故意讓 `CL_INV` 不清除時，一致性測試會失敗。
+  - 上板 5/5 PASS。
+- 資源（和 `5738df6` 比）：LUT 70.8%（+594）、slice 96.1%、BRAM 75.2%、DSP 233。

@@ -84,6 +84,7 @@ elementwise ops.  All changes below are bit-exact with the TFLM reference:
 | LayerNorm (MEAN, SQUARED_DIFFERENCE, MEAN, RSQRT, 3x MUL, SUB, ADD) fused into custom op `AAML_LAYERNORM` | `rewrite_model.cc` (`--no-layernorm` to skip) + `tflm_patches/.../aaml_layernorm.cc`, registered in `project/tflm_ops.cc` | Same Prepare math and element formulas as each original op; the host build checks every fast requantization against `MultiplyByQuantizedMultiplier` |
 | (0,2,1,3) TRANSPOSEs around BATCH_MATMUL removed; the NPU uses head-interleaved strides | `rewrite_model.cc` (`--no-bmm-fold` to skip) + `tflm_patches/.../batch_matmul.cc` (`PrepareFolded`) | Only the layout changes (same bytes, same descriptor arithmetic); the software NPU model follows the descriptor strides exactly; BIT-EXACT |
 | int8 TANH by a 256-entry table | `tflm_patches/.../tanh.cc` (`AAML_TANH_LUT=0` to skip) | Table filled in Prepare by the reference int8 Tanh itself (elementwise); the host build compares every call with the reference |
+| Embedding GATHER folded into the first `AAML_LAYERNORM` (the op reads row `ids[r]` of the constant table; the NPU gets a per-row offset list) | `rewrite_model.cc` (`--no-gather-ln` to skip) + `tflm_patches/.../aaml_layernorm.cc` | Only applied when the GATHER output feeds nothing else and has the same scale/zero point; GATHER copies bytes, so the LayerNorm sees the same int8 rows; every id is range-checked (CPU and NPU); BIT-EXACT |
 
 ## RV32 instruction-count emulator (`rv_sim.py`)
 

@@ -104,7 +104,12 @@ enum { kX = 0, kGamma, kBeta, kQMean, kQSq, kQVar, kQR, kQ127, kQ128, kQ129, kQ1
        kAddOther = kNumInputs,  // other ADD operand (full shape or one row)
        kQX,                     // carrier: quantization of x = ADD output
        kSwap,                   // carrier data: 1 if kAddOther is ADD's input 0
-       kNumInputsFused };
+       kNumInputsFused,
+       // Fused embedding GATHER (rewrite_model FuseGatherIntoLayerNorm): input
+       // kX is then the [vocab, n] table, row r of the full ADD operand is
+       // table row ids[r], plus:
+       kIds = kNumInputsFused,  // int32 ids, one per row
+       kNumInputsGather };
 
 struct QP {
   float scale;
@@ -168,10 +173,14 @@ struct LnData {
   bool mismatch;         // host only: fast requant differed from reference
   bool fused_add;        // x = ADD(input kX, input kAddOther), see enum
   bool other_row;        // kAddOther is one row broadcast to every row
+  bool gather;           // kX is a table indexed by kIds, see enum
+  int vocab;             // gather: table rows
+  int rows;              // gather: rows (ids); else from kX
   int8_t* addx;          // [kX value + 128][other + 128] = x
   int8_t* xrow;          // [n] current x row
 #if AAML_LN_USE_NPU
   NpuDesc* npu_desc;     // NPU LayerNorm job, or nullptr: CPU path
+  uint8_t* npu_small;    // its small-table block
 #endif
   int32_t ax_scf[256];   // fused ADD: rescaled full operand, index v + 128
   int32_t ax_sco[256];   // fused ADD: rescaled other operand
@@ -402,7 +411,7 @@ TfLiteStatus PrepareNpuLn(TfLiteContext* context, TfLiteNode* node, LnData* d) {
   TfLiteTensor* x = mc->AllocateTempInputTensor(node, kX);
   TF_LITE_ENSURE(context, x != nullptr);
   const int n = d->n;
-  const int rows = static_cast<int>(NumElements(x) / n);
+  const int rows = d->gather ? d->rows : static_cast<int>(NumElements(x) / n);
   mc->DeallocateTempTfLiteTensor(x);
   if (rows < AAML_LN_NPU_MIN_ROWS || n > 512) return kTfLiteOk;
   // MUL(x, t127) of v = (x - zx) * (t7 - z7) in [mlo, mhi]: v << left must
@@ -415,12 +424,17 @@ TfLiteStatus PrepareNpuLn(TfLiteContext* context, TfLiteNode* node, LnData* d) {
   if (left > 30 || (static_cast<int64_t>(std::max(-mlo, mhi)) << left) > std::numeric_limits<int32_t>::max())
     return kTfLiteOk;
 
+  // Gather: off[r] = ids[r] * n (rows <= 125) at NPU_LN_SM_GO, written in Eval.
+  const int small_bytes = d->gather ? NPU_LN_SMALL_BYTES_GATHER : NPU_LN_SMALL_BYTES;
+  const uint32_t gather_max = d->gather ? static_cast<uint32_t>(d->vocab - 1) * n : 0;
+  if (d->gather && gather_max >= (1u << 28)) return kTfLiteOk;
   auto* small = static_cast<uint8_t*>(
-      context->AllocatePersistentBuffer(context, NPU_LN_SMALL_BYTES));
+      context->AllocatePersistentBuffer(context, small_bytes));
   auto* desc = static_cast<NpuDesc*>(
       context->AllocatePersistentBuffer(context, sizeof(NpuDesc)));
   TF_LITE_ENSURE(context, small != nullptr && desc != nullptr);
-  memset(small, 0, NPU_LN_SMALL_BYTES);
+  memset(small, 0, small_bytes);
+  d->npu_small = small;
   const auto i32 = [&](int off) { return reinterpret_cast<int32_t*>(small + off); };
   memcpy(small + NPU_LN_SM_THR1, d->thr1, 1024);
   memcpy(small + NPU_LN_SM_THR2, d->thr2, 1024);
@@ -490,6 +504,8 @@ TfLiteStatus PrepareNpuLn(TfLiteContext* context, TfLiteNode* node, LnData* d) {
   p.x_stride = p.y_stride = n;
   p.other_stride = d->other_row ? 0 : n;
   p.fused_add = d->fused_add ? 1 : 0;
+  p.gather = d->gather ? 1 : 0;
+  p.gather_max = gather_max;
   p.zx = mp.z1;
   p.z7 = mp.z2;
   p.sqall = d->sqall;
@@ -502,7 +518,8 @@ TfLiteStatus PrepareNpuLn(TfLiteContext* context, TfLiteNode* node, LnData* d) {
 #endif
 
 TfLiteStatus LnPrepare(TfLiteContext* context, TfLiteNode* node) {
-  const bool fused = NumInputs(node) == kNumInputsFused;
+  const bool gather = NumInputs(node) == kNumInputsGather;
+  const bool fused = gather || NumInputs(node) == kNumInputsFused;
   TF_LITE_ENSURE(context, fused || NumInputs(node) == kNumInputs);
   TF_LITE_ENSURE_EQ(context, NumOutputs(node), 1);
   auto* d = static_cast<LnData*>(node->user_data);
@@ -523,7 +540,24 @@ TfLiteStatus LnPrepare(TfLiteContext* context, TfLiteNode* node) {
   TF_LITE_ENSURE(context, out != nullptr);
   TF_LITE_ENSURE_TYPES_EQ(context, out->type, kTfLiteInt8);
   const QP qo = QuantOf(out);
+  const int out_elems = NumElements(out);
   mc->DeallocateTempTfLiteTensor(out);
+  d->gather = gather;
+  d->vocab = 0;
+  d->rows = 0;
+  if (gather) {
+    // y row r = LayerNorm(ADD(table[ids[r]], other row)).
+    TfLiteTensor* ids = mc->AllocateTempInputTensor(node, kIds);
+    TfLiteTensor* tab = mc->AllocateTempInputTensor(node, kX);
+    TF_LITE_ENSURE(context, ids != nullptr && tab != nullptr && n > 0);
+    TF_LITE_ENSURE_TYPES_EQ(context, ids->type, kTfLiteInt32);
+    d->rows = static_cast<int>(NumElements(ids));
+    d->vocab = static_cast<int>(NumElements(tab) / n);
+    TF_LITE_ENSURE(context, d->vocab >= 1 && d->rows >= 1);
+    TF_LITE_ENSURE_EQ(context, out_elems, d->rows * n);
+    mc->DeallocateTempTfLiteTensor(ids);
+    mc->DeallocateTempTfLiteTensor(tab);
+  }
 
   if (fused) {
 #if AAML_LN_LUT >= 1
@@ -537,6 +571,7 @@ TfLiteStatus LnPrepare(TfLiteContext* context, TfLiteNode* node) {
     const QP qf = q[kX], qv = QuantOf(o), qxx = QuantOf(qx);
     const bool swap = sw->data.int8[0] != 0;
     d->other_row = NumElements(o) == n;
+    TF_LITE_ENSURE(context, d->other_row || NumElements(o) == out_elems);
     mc->DeallocateTempTfLiteTensor(o);
     mc->DeallocateTempTfLiteTensor(qx);
     mc->DeallocateTempTfLiteTensor(sw);
@@ -787,11 +822,25 @@ TfLiteStatus LnEvalLut(TfLiteContext* context, TfLiteNode* node) {
   const TfLiteEvalTensor* xt = micro::GetEvalInput(context, node, kX);
   TfLiteEvalTensor* yt = micro::GetEvalOutput(context, node, 0);
   const int n = d->n;
-  const int rows = ElementCount(*xt->dims) / n;
+  const int rows = d->gather ? d->rows : ElementCount(*xt->dims) / n;
   const int8_t* xin = micro::GetTensorData<int8_t>(xt);
   int8_t* y = micro::GetTensorData<int8_t>(yt);
+  // Gather: row r of the full ADD operand is table row ids[r].
+  const int32_t* ids = nullptr;
+  if (d->gather) {
+    ids = micro::GetTensorData<int32_t>(micro::GetEvalInput(context, node, kIds));
+    for (int r = 0; r < rows; ++r)
+      if (ids[r] < 0 || ids[r] >= d->vocab) {
+        MicroPrintf("AAML_LAYERNORM: gather index %d out of range", static_cast<int>(ids[r]));
+        return kTfLiteError;
+      }
+  }
 #if AAML_LN_USE_NPU
   if (d->npu_desc != nullptr) {
+    if (ids) {
+      uint32_t* off = reinterpret_cast<uint32_t*>(d->npu_small + NPU_LN_SM_GO);
+      for (int r = 0; r < rows; ++r) off[r] = static_cast<uint32_t>(ids[r]) * n;
+    }
     const int8_t* other =
         d->fused_add ? micro::GetTensorData<int8_t>(micro::GetEvalInput(context, node, kAddOther))
                      : xin;
@@ -829,7 +878,7 @@ TfLiteStatus LnEvalLut(TfLiteContext* context, TfLiteNode* node) {
     const int8_t* x;
     int32_t sum = 0;
     if (addx) {
-      const int8_t* fr = xin + r * n;
+      const int8_t* fr = ids ? xin + ids[r] * n : xin + r * n;
       const int8_t* orow = d->other_row ? other : other + r * n;
       int8_t* xr = d->xrow;
 #if AAML_LN_ARITH & 1
@@ -853,7 +902,7 @@ TfLiteStatus LnEvalLut(TfLiteContext* context, TfLiteNode* node) {
 #endif
       x = xr;
     } else {
-      x = xin + r * n;
+      x = ids ? xin + ids[r] * n : xin + r * n;
     }
 #if AAML_LN_UNROLL && !(AAML_LN_ARITH & 1)
     if (!addx) {

@@ -38,18 +38,19 @@ C 填寫 descriptor，NPU 自行讀取。格式是 24 個 little-endian 32-bit w
 | 16–20 | 依序為 `x_offset, w_offset, y_zero_point, clamp_min, clamp_max`，均為有號整數 |
 | 21–23 | 保留，固定為 0 |
 
-**LAYERNORM 工作**（flags bit 2 = 1；bit 3 = 1 表示輸入是殘差 `ADD(X, other)`）沿用同一個 96-byte descriptor，以下欄位改變意義，其餘必須為 0：
+**LAYERNORM 工作**（flags bit 2 = 1；bit 3 = 1 表示輸入是殘差 `ADD(X, other)`；bit 5 = 1 表示 gather，只能和 bit 3 一起使用）沿用同一個 96-byte descriptor，以下欄位改變意義，其餘必須為 0：
 
 | Word | 內容 |
 | --- | --- |
-| 2、3、4 | X、other（bit 3 = 0 時填 X）、Y 的位址 |
-| 5 | 小表區塊（4-byte 對齊，13,312 bytes，每 1 KB 一區）：`int32 thr1[256]`、`int32 thr2[256]`；`int8 rsqtab[256]`、`uint8 rsqok[256]`、`uint8 idx[n]`（欄 c 用 `s1` 的第幾項）；之後依序為 `s1`、`s2`、`thrS`、`thrM`、`a1`、`a2`、`thrA`、`x1`、`x2`、`thrX`，都是 `int32[256]`（門檻表第 0 項不用；`x*` 三區只有 bit 3 = 1 時讀取） |
+| 2、3、4 | X、other（bit 3 = 0 時填 X）、Y 的位址；gather 時 X 是整張 embedding 表的起點 |
+| 5 | 小表區塊（4-byte 對齊，13,312 bytes，每 1 KB 一區）：`int32 thr1[256]`、`int32 thr2[256]`；`int8 rsqtab[256]`、`uint8 rsqok[256]`、`uint8 idx[n]`（欄 c 用 `s1` 的第幾項）；之後依序為 `s1`、`s2`、`thrS`、`thrM`、`a1`、`a2`、`thrA`、`x1`、`x2`、`thrX`，都是 `int32[256]`（門檻表第 0 項不用；`x*` 三區只有 bit 3 = 1 時讀取）；gather 時區塊為 14,336 bytes，最後 1 KB 是 `uint32 off[列數]` |
 | 6、7 | 列數（1–125）、每列元素數 n（1–512） |
 | 10、11、12 | X、other、Y 的 row stride；other 的 stride 為 0 表示所有列共用同一列 |
 | 13 | `MUL(x, t127)` 的 zero point：bits [7:0] 為 x 的 `zx`、bits [15:8] 為 t127 的 `z7`（int8），bits [31:16] 為 0 |
+| 14 | gather 時為最大合法列偏移 `gather_max`（< 2^28；DDR 範圍檢查把 X 視為 `gather_max + n` bytes），否則為 0 |
 | 17–19 | 依序為 SQDIFF、`MUL(r, gamma)`、`MUL(mean, ·)` 的 `[列][欄]` int8 查找表位址（4-byte 對齊） |
 
-每列：`x = bit 3 ? QX(x1[X+128] + x2[other+128]) : X`；mean、variance 由 `thr1`、`thr2` 二分搜尋，r 查 `rsqtab`；`t7`、`t9` 查 17–19 的表；`t130 = QS(s1[idx[c]] + s2[t9+128])`、`t128 = QM((x−zx)(t7−z7))`、`y = QA(a1[t128+128] + a2[t130+128])`。`QT(v)` 為滿足 `thrT[i] ≤ v` 的最大 `i`（1–255，沒有則為 0）減 128，以 30-bit（QM 為 18-bit）二補數比較。殘差 ADD、SUB、`MUL(x, t127)`、最終 ADD 都是把一個整數（兩個運算元各自換算後的和，或乘積）requantize，而 requantize 對該整數單調不減，所以 255 個門檻就能精確表示；kernel 在 Prepare 用 TFLM 參考運算算出這些表和門檻（host 版另外逐項比對原本的 64 KB 表），因此和 CPU kernel 逐 bit 相同。某列的 variance 沒有對應的 RSQRT（`rsqok = 0`）時以 `0x0503` 結束。
+每列：`x = bit 3 ? QX(x1[X+128] + x2[other+128]) : X`；mean、variance 由 `thr1`、`thr2` 二分搜尋，r 查 `rsqtab`；`t7`、`t9` 查 17–19 的表；`t130 = QS(s1[idx[c]] + s2[t9+128])`、`t128 = QM((x−zx)(t7−z7))`、`y = QA(a1[t128+128] + a2[t130+128])`。`QT(v)` 為滿足 `thrT[i] ≤ v` 的最大 `i`（1–255，沒有則為 0）減 128，以 30-bit（QM 為 18-bit）二補數比較。殘差 ADD、SUB、`MUL(x, t127)`、最終 ADD 都是把一個整數（兩個運算元各自換算後的和，或乘積）requantize，而 requantize 對該整數單調不減，所以 255 個門檻就能精確表示；kernel 在 Prepare 用 TFLM 參考運算算出這些表和門檻（host 版另外逐項比對原本的 64 KB 表），因此和 CPU kernel 逐 bit 相同。某列的 variance 沒有對應的 RSQRT（`rsqok = 0`）時以 `0x0503` 結束。gather 時第 r 列的 X 在 `X + off[r]`（併入的 embedding GATHER：kernel 每次執行前寫入 `off[r] = id[r] × n`），某列 `off[r] > gather_max` 時以 `0x0603` 結束。
 
 **SOFTMAX 工作**（flags = 16）對 X 的每一列做 int8 softmax，使用以下欄位，其餘必須為 0：
 
@@ -112,11 +113,11 @@ A 依[模板的 MultiplyByQuantizedMultiplier](./tflite-micro/tensorflow/lite/ke
 
 **FC 在 M≥32 時改成 X 常駐。** 整個 X（M≤125 列，每列 K bytes）只載入一次，放進 W 緩衝當成它的欄；W 的列每 7 個一組（7 個輸出特徵）連同這 7 筆 Qparams 依序流經 X slots。這時 microtile 的列是輸出特徵、欄是 token，結果逐欄讀出，同一個 token 的 7 個特徵是 Y 中連續的 bytes。X 和 W 都只從 DDR 讀一次；W 常駐時 X 要每個 W slab 重讀一次，K=2048 的 FFN2 因此受頻寬限制。運算和捨入完全相同，只是排程方向不同。
 
-**LayerNorm 引擎（B，`npu_ln.v`）。** LAYERNORM 工作不用 PE。殘差 ADD、SUB、`MUL(x, t127)`、最終 ADD 四步各由一個量化單元算出：兩個 256 項的 int32 運算元表放在一塊 block RAM（`npu_ln_pair`，下一個 cycle 給出兩項），相加（`MUL` 用一個 9×9 乘法）後進入 8 級管線化的門檻二分搜尋（`npu_ln_q`，第 j 級用自己 LUTRAM 中的 2^j 個門檻），每 cycle 可接受一個輸入。工作開始時只用一個 DMA 命令讀入 13 KB 的小表區塊（原本要讀 4 張 64 KB 表，約 5 萬 cycles）。每列依序：讀 X／other 經 QX 得 x 並加總 → 門檻二分搜尋得 mean → 讀該 mean 的 SQDIFF 列、每 cycle 4 個元素加總 → 二分搜尋得 variance 與 r → 讀該 r 的 `MUL(r, gamma)` 列 → 每 cycle 1 個元素經 QS、QM、QA 輸出 Y。mean 與 r 和上一列相同時不重讀該列的表。GEMM 與 LayerNorm 共用讀寫 DMA，兩種工作不會同時執行。
+**LayerNorm 引擎（B，`npu_ln.v`）。** LAYERNORM 工作不用 PE。殘差 ADD、SUB、`MUL(x, t127)`、最終 ADD 四步各由一個量化單元算出：兩個 256 項的 int32 運算元表放在一塊 block RAM（`npu_ln_pair`，下一個 cycle 給出兩項），相加（`MUL` 用一個 9×9 乘法）後進入 8 級管線化的門檻二分搜尋（`npu_ln_q`，第 j 級用自己 LUTRAM 中的 2^j 個門檻），每 cycle 可接受一個輸入。工作開始時只用一個 DMA 命令讀入 13 KB 的小表區塊（原本要讀 4 張 64 KB 表，約 5 萬 cycles）。每列依序：讀 X／other 經 QX 得 x 並加總 → 門檻二分搜尋得 mean → 讀該 mean 的 SQDIFF 列、每 cycle 4 個元素加總 → 二分搜尋得 variance 與 r → 讀該 r 的 `MUL(r, gamma)` 列 → 每 cycle 1 個元素經 QS、QM、QA 輸出 Y。mean 與 r 和上一列相同時不重讀該列的表。gather 工作的列偏移隨小表區塊載入，存在 LUTRAM；載入端開始一列時用 `X + off[r]` 取代 `X + r × stride`，並檢查 `off[r] ≤ gather_max`。GEMM 與 LayerNorm 共用讀寫 DMA，兩種工作不會同時執行。
 
 LayerNorm 引擎以列為單位分成三段管線，同時處理三列：載入端以 64-byte 為單位讀第 r+2 列的 X／other（最多 4 筆、256 bytes 在途：板上讀取來回約 80 cycles，只有 2 筆時，含殘差 ADD 的一列（X 與 other 共 1 KB）要約 640 cycles 才讀完，比輸出段每列的 n+23 cycles 慢），第一段在資料到達時就經 QX（11 級）、加總並寫入 x；第二段對第 r+1 列做 mean 搜尋、讀 SQDIFF 列並加總、variance／r 搜尋、讀 `MUL(r, gamma)` 列；輸出段對第 r 列每 cycle 處理一個元素（22 級：QS 與 QM 並行，再接 QA），寫出 Y。a/b 列緩衝、t7／t9 列和 SQDIFF 標記各有兩組，x 有三組，各段只在交接時切換；輸出段因寫入反壓暫停時整條管線一起暫停，第一段的 QX 不受影響。第二段的表列讀取優先於載入端使用讀 DMA。Verilator 中 125×512 的工作從 159,702 降到 73,272 cycles；板上 test 0 的 15 個 LN 工作有 14 個在 73.2K–78.0K cycles。
 
-**SOFTMAX 引擎（B，`npu_softmax.v`）。** 每列四步：讀入時查 `lut` 並求最大值；每 cycle 4 個元素查 `exp_acc` 並加總；算倒數；每 cycle 輸出 1 個元素。倒數的 7 次乘法和每個輸出的乘法都送進 GEMM 的 requant 管線（SRDHM、RoundingDivideByPOT、加 zero-point、clamp 正好相同），不另外使用 DSP。兩個列緩衝交替使用，計算目前這一列時載入下一列。
+**SOFTMAX 引擎（B，`npu_softmax.v`）。** 每列四步：讀入時查 `lut` 並求最大值；每 cycle 4 個元素查 `exp_acc` 並加總；算倒數；每 cycle 輸出 1 個元素。倒數的 7 次乘法和每個輸出的乘法都送進 GEMM 的 requant 管線（SRDHM、RoundingDivideByPOT、加 zero-point、clamp 正好相同），不另外使用 DSP。同時有三列在處理：輸出單元每 cycle 送出第 r 列的一個元素時，求和單元對第 r+1 列加總、正規化並做 Newton 疊代，載入端把後面的列讀進空的緩衝（共四個列緩衝）。Newton 的乘法優先送入管線，每次只讓輸出晚一個 cycle；管線依序傳回結果，每個請求附一個 tag 區分 Newton 結果和輸出 byte。沒有請求在管線中時收到的結果，是前一個被中止的工作留下的，直接丟棄。Verilator 中 1000×125 的工作從 228,588 降到 135,192 cycles（每列約 135 cycles）；板上 test 0 的兩個工作共 273,139 cycles（原 452,970）。
 
 **載入和輸出都與計算重疊。** B 的 W 與 X 載入是兩條獨立的命令流（共用讀取埠）：X 優先，X 兩個 slot 都滿時由 W 填空檔，所以下一個 W slab 在目前 slab 計算時就載入。每個 PE 在收到一個 tile 的最後一個 K 元素後，自己把累加結果存進結果暫存器，所以下一個 tile 緊接著送入陣列，不必等陣列排空；requant 與結果輸出和下一個 tile 的計算同時進行。只有在上一個 tile 的結果還沒全部送進 requant 管線時，下一個 tile 的最後一個 K 元素才會等待。B 依每個 tile 的 context 收結果，W slot（含 Qparams）在該 slab 最後一個 tile 的結果輸出完才釋放。
 
@@ -147,7 +148,7 @@ C 不呼叫 `cbo_clean()` 或 `cbo_invalidate()`，也不另發 coherence 指令
 v1 實作（B）：NPU 的 `coh_req/op/lo/hi` 與 CPU 的 `coh_ack/err` 是 [NPU.v](./Platform/hw/srcs/NPU.v) 和 [CPU.v](./Platform/hw/srcs/sources_1/imports/CPU.v) 之間的獨立訊號，不經過 AXI。[dcache_npu_arb.v](./Platform/hw/srcs/sources_1/imports/dcache_npu_arb.v) 只在 D-cache 閒置、且 CPU 的 MEM 階段沒有任何記憶體指令在途時，把 cache 交給 NPU。這顆 CPU 發出 load/store 後會繼續執行後面的指令，`START` 可能在前一筆 store 還沒進 cache 時就已執行（slow path 的存取要約 3 個 cycle 才到 cache），所以必須等 MEM 清空，才能保證 `START` 之前的所有 store 都會被 clean 寫回。NPU 使用期間到達的 CPU 請求會暫存，等 NPU 完成後重送，所以 CPU 只會覺得那次存取比較慢。兩種操作都沿用 [dcache_pro.v](./Platform/hw/srcs/sources_1/imports/dcache_pro.v) 原有的逐 set walk。D-cache 為 32 KiB（2 ways × 512 sets × 32-byte lines），每次 walk 約 512 個 cycle 加上 dirty line 的寫回：
 
 - `op=0`：寫回所有 dirty lines，也就是 fence.i 的那一趟。第 1 步只做這一次，就同時涵蓋 descriptor、X、W、Qparams，以及 Y 和共用 line 的其他 bytes。
-- `op=1`：把 `[lo, hi]` 內的 lines 先寫回 dirty 的、再全部 invalidate。第 3 步以 Y 的外框範圍呼叫一次。範圍內不含 Y byte 的間隙 lines（例如交錯的 heads）若被 CPU 合法寫髒，會先寫回再 invalidate，不會遺失。
+- `op=1`：把 `[lo, hi]` 內的 lines 先寫回 dirty 的、再全部 invalidate。第 3 步以 Y 的外框範圍呼叫一次。範圍內不含 Y byte 的間隙 lines（例如交錯的 heads）若被 CPU 合法寫髒，會先寫回再 invalidate，不會遺失。掃描到某個 set 時只先記下範圍內的乾淨 ways，下一個 cycle（`CL_INV`）才清除它們的 valid 位元；含這種 line 的 set 因此多 1 個 cycle。若在同一個 cycle 內清除，tag 讀取和兩個 27 位元的範圍比較會直接接到 valid LUTRAM 的寫入致能，80 MHz 下過不了時序。
 
 walk 寫回失敗時，`STATUS` 回報 `ERROR`，原因碼 4。
 

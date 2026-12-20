@@ -67,7 +67,8 @@ module npu_dispatch (
     localparam [31:0] BUSY = 1, DONE = 2;
     localparam [31:0] BAD_DESCRIPTOR = 32'h0103, READ_ERROR = 32'h0203,
                       WRITE_ERROR = 32'h0303, COHERENCE_ERROR = 32'h0403,
-                      LAYERNORM_ERROR = 32'h0503; // a row's RSQRT is undefined
+                      LAYERNORM_ERROR = 32'h0503, // a row's RSQRT is undefined
+                      GATHER_ERROR = 32'h0603;    // a gather row offset > desc[14]
 
     localparam [2:0] T_IDLE  = 3'd0,
                      T_PRE   = 3'd1, // clean D-cache before any DDR read
@@ -138,9 +139,11 @@ module npu_dispatch (
     end
     // LAYERNORM job: X/other/Y rows of n bytes, strides 10..12 (other stride 0
     // = one row for all), small-table block at desc[5], MUL zero points in
-    // desc[13], row tables 17..19.
+    // desc[13], row tables 17..19. Gather (bit 5, fused only): X row r is at
+    // desc[2] + off[r] (small-table block), off[r] <= desc[14] < 2^28.
     wire ln_mode = desc[1][2];
     wire ln_fused = desc[1][3];
+    wire ln_gather = desc[1][5];
     wire ln_one_other = desc[11] == 0;
     // SOFTMAX job: X/Y rows of n bytes, strides 10 and 12, tables at desc[5].
     wire sm_mode = desc[1][4];
@@ -158,12 +161,14 @@ module npu_dispatch (
         table_ok = a >= DDR_FIRST && a <= TABLE_END && a[1:0] == 2'b00;
     endfunction
     wire ln_static =
-        desc[0] == 1 && desc[1][31:4] == 0 && desc[1][1:0] == 0 && desc[1][2] &&
+        desc[0] == 1 && desc[1][31:6] == 0 && desc[1][4] == 0 && desc[1][1:0] == 0 &&
+        desc[1][2] && (!ln_gather || ln_fused) &&
         m >= 1 && m <= 125 && n >= 1 && n <= 512 && desc[8] == 0 &&
         desc[9] == 0 && x_stride >= n && y_stride >= n &&
         (ln_one_other || w_stride >= n) &&
         table_ok(desc[5]) && desc[13][31:16] == 0 &&
-        desc[14] == 0 && desc[15] == 0 && desc[16] == 0 &&
+        (ln_gather ? desc[14][31:28] == 0 : desc[14] == 0) &&
+        desc[15] == 0 && desc[16] == 0 &&
         table_ok(desc[17]) && table_ok(desc[18]) && table_ok(desc[19]) &&
         desc[20] == 0 && desc[21] == 0 && desc[22] == 0 && desc[23] == 0;
 
@@ -215,15 +220,17 @@ module npu_dispatch (
             default: begin t_base = desc[2]; t_rows = m; t_rstride = x_stride;
                         t_bytes = n; t_bstride = 0; t_count = 1; end
         endcase else if (ln_mode) case (chk_tensor)
-            2'd0: begin t_base = desc[2]; t_rows = m; t_rstride = x_stride;
-                        t_bytes = n; t_bstride = 0; t_count = 1; end
+            2'd0: begin t_base = desc[2]; t_rows = ln_gather ? 32'd1 : m;
+                        t_rstride = ln_gather ? 32'd0 : x_stride;
+                        t_bytes = ln_gather ? desc[14] + n : n;
+                        t_bstride = 0; t_count = 1; end
             2'd1: begin t_base = ln_fused ? desc[3] : desc[2];
                         t_rows = ln_one_other ? 32'd1 : m; t_rstride = w_stride;
                         t_bytes = n; t_bstride = 0; t_count = 1; end
             2'd2: begin t_base = desc[4]; t_rows = m; t_rstride = y_stride;
                         t_bytes = n; t_bstride = 0; t_count = 1; end
             default: begin t_base = desc[5]; t_rows = 1; t_rstride = 0;
-                        t_bytes = ln_fused ? 32'd13312 : 32'd10240;
+                        t_bytes = ln_gather ? 32'd14336 : ln_fused ? 32'd13312 : 32'd10240;
                         t_bstride = 0; t_count = 1; end
         endcase else case (chk_tensor)
             2'd0: begin t_base = desc[2]; t_rows = m; t_rstride = x_stride;
@@ -245,7 +252,7 @@ module npu_dispatch (
     wire sm_run = run && sm_mode;
 
     reg ln_start, ln_finished;
-    wire ln_idle, ln_done, ln_error;
+    wire ln_idle, ln_done, ln_error, ln_gerr;
     wire ln_cmd_valid, ln_rd_ready, ln_seg_valid;
     wire [31:0] ln_cmd_addr, ln_seg_addr;
     wire [15:0] ln_cmd_len;
@@ -567,8 +574,9 @@ module npu_dispatch (
 
     npu_ln layernorm (
         .clk(clk), .rst_n(rst_n), .start(ln_start), .abort(abort),
-        .idle(ln_idle), .done(ln_done), .error(ln_error),
-        .fused(ln_fused), .x_addr(desc[2]), .o_addr(desc[3]), .y_addr(desc[4]),
+        .idle(ln_idle), .done(ln_done), .error(ln_error), .gather_error(ln_gerr),
+        .fused(ln_fused), .gather(ln_gather), .gather_max(desc[14]),
+        .x_addr(desc[2]), .o_addr(desc[3]), .y_addr(desc[4]),
         .small_addr(desc[5]), .rows(m), .n(n),
         .x_stride(x_stride), .o_stride(w_stride), .y_stride(y_stride),
         .mul_zp(desc[13][15:0]), .sqall_addr(desc[17]), .t127_addr(desc[18]),
@@ -590,7 +598,8 @@ module npu_dispatch (
     // ------------------------------------------------------------ control
     wire run_error = rd_error || wr_error || q_bad || (ln_done && ln_error);
     wire [31:0] run_error_code = rd_error ? READ_ERROR : wr_error ? WRITE_ERROR :
-                                 q_bad ? BAD_DESCRIPTOR : LAYERNORM_ERROR;
+                                 q_bad ? BAD_DESCRIPTOR :
+                                 ln_gerr ? GATHER_ERROR : LAYERNORM_ERROR;
     wire run_finished = (ln_mode || sm_mode ? ln_finished : c_state == C_DONE && !seg_pending) &&
                         wr_idle && rd_quiet;
     wire start_ok = rs2 == 96 && rs1[1:0] == 0 && rs1 >= DDR_FIRST && rs1 <= DDR_END - 96;

@@ -46,6 +46,7 @@ extern "C" {
 #define NPU_ERR_AXI_WRITE 3
 #define NPU_ERR_COHERENCE 4
 #define NPU_ERR_LAYERNORM 5  // LAYERNORM: a row's variance has no RSQRT
+#define NPU_ERR_GATHER 6     // LAYERNORM gather: a row offset > gather_max
 
 // Descriptor word 1 (flags)
 #define NPU_FLAG_W_KN (1u << 0)       // W stored [K][N] (else [N][K])
@@ -53,6 +54,7 @@ extern "C" {
 #define NPU_FLAG_LAYERNORM (1u << 2)  // LayerNorm job, see NpuLnParams
 #define NPU_FLAG_LN_ADD (1u << 3)     // LAYERNORM: x = ADD(X row, other row)
 #define NPU_FLAG_SOFTMAX (1u << 4)    // softmax job, see NpuSoftmaxParams
+#define NPU_FLAG_LN_GATHER (1u << 5)  // LAYERNORM: X row r at X + off[r]
 
 // Descriptor word indices
 enum {
@@ -86,6 +88,7 @@ enum {
   NPU_LN_D_SMALL_ADDR = NPU_D_Q_ADDR,         // small-table block, see below
   NPU_LN_D_OTHER_STRIDE = NPU_D_W_ROW_STRIDE, // 0: one row for all rows
   NPU_LN_D_MUL_ZP = 13,                       // bits 7:0 zx, 15:8 z7 (int8)
+  NPU_LN_D_GATHER_MAX = 14,                   // gather: largest valid off[r]
   NPU_LN_D_SQ_ADDR = 17,
   NPU_LN_D_T127_ADDR = 18,
   NPU_LN_D_T129_ADDR = 19,
@@ -129,15 +132,21 @@ typedef struct {
 // thrT[i] <= v (-128 if none), computed in w-bit two's complement (w = 30,
 // and 18 for QM): sums wrap to w bits and thresholds are sign-extended from
 // their low w bits. The kernel keeps every value in range, so nothing wraps.
+// gather (needs fused_add): X row r starts at X + off[r], off = the int32
+// array at NPU_LN_SM_GO of the small-table block (an embedding GATHER fused
+// into the LayerNorm: the kernel writes off[r] = id[r] * n before each run);
+// a row with off[r] > gather_max (unsigned) ends the job with NPU_ERR_GATHER.
 typedef struct {
   int32_t rows, n;                           // rows 1..125, n 1..512
   int32_t x_stride, other_stride, y_stride;  // other_stride 0: one row
   int fused_add;
+  int gather;
+  uint32_t gather_max;   // < 2^28
   int32_t zx, z7;        // MUL(x, t127) zero points, int8 range
   const int8_t* sqall;   // [256][256]
   const int8_t* t127all; // [256][n]
   const int8_t* t129all; // [256][256]
-  const void* small;     // NPU_LN_SMALL_BYTES, offsets NPU_LN_SM_*
+  const void* small;     // NPU_LN_SMALL_BYTES (_GATHER), offsets NPU_LN_SM_*
 } NpuLnParams;
 // Small-table block: int32 tables of 256 entries (entry 0 of a threshold
 // table is unused), except rsqtab (int8), rsqok (uint8) and idx (uint8 per
@@ -160,6 +169,8 @@ enum {
   NPU_LN_SM_X2 = 11264,
   NPU_LN_SM_XT = 12288,
   NPU_LN_SMALL_BYTES = 13312,
+  NPU_LN_SM_GO = 13312,            // gather: int32 off[rows]
+  NPU_LN_SMALL_BYTES_GATHER = 14336,
 };
 
 // QT of the LayerNorm job (see above).

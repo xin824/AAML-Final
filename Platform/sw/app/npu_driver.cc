@@ -218,11 +218,14 @@ int npu_ln_desc_build(NpuDesc* d, const NpuLnParams* p) {
   }
   if (p->rows < 1 || p->rows > 125 || p->n < 1 || p->n > 512 || p->x_stride < p->n ||
       p->y_stride < p->n || (p->other_stride != 0 && p->other_stride < p->n) ||
-      p->zx < -128 || p->zx > 127 || p->z7 < -128 || p->z7 > 127 || ((uintptr_t)d & 3u))
+      p->zx < -128 || p->zx > 127 || p->z7 < -128 || p->z7 > 127 || ((uintptr_t)d & 3u) ||
+      (p->gather && (!p->fused_add || p->gather_max >= (1u << 28))))
     return -1;
   uint32_t* v = d->w;
   v[NPU_D_VERSION] = NPU_DESC_VERSION;
-  v[NPU_D_FLAGS] = NPU_FLAG_LAYERNORM | (p->fused_add ? NPU_FLAG_LN_ADD : 0u);
+  v[NPU_D_FLAGS] = NPU_FLAG_LAYERNORM | (p->fused_add ? NPU_FLAG_LN_ADD : 0u) |
+                   (p->gather ? NPU_FLAG_LN_GATHER : 0u);
+  v[NPU_LN_D_GATHER_MAX] = p->gather ? p->gather_max : 0u;
   v[NPU_LN_D_SMALL_ADDR] = addr[3];
   v[NPU_D_M] = (uint32_t)p->rows;
   v[NPU_D_N] = (uint32_t)p->n;

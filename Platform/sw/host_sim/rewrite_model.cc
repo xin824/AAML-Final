@@ -3,10 +3,11 @@
 //   rewrite_model <in.tflite> <out.tflite> [--no-const-attn] [--no-cls]
 //                 [--no-identity] [--no-layernorm] [--no-add-ln]
 //                 [--no-softmax-mul] [--no-reshape-fold] [--no-bmm-fold]
+//                 [--no-gather-ln]
 //
 // Passes 1) and 2) are described here; the later ones (identity ops,
-// LayerNorm fusion, ADD -> LayerNorm, MUL -> SOFTMAX, RESHAPE folding,
-// TRANSPOSE -> BATCH_MATMUL) have their own comments below.
+// LayerNorm fusion, ADD -> LayerNorm, GATHER -> LayerNorm, MUL -> SOFTMAX,
+// RESHAPE folding, TRANSPOSE -> BATCH_MATMUL) have their own comments below.
 //
 // 1) Constant-attention layers.  If the softmax input can only ever take ONE
 //    int8 value (proved by exhaustively evaluating the int8 ADD/SUB/MUL chain
@@ -595,6 +596,46 @@ static int FuseAddIntoLayerNorm() {
 }
 
 // ---------------------------------------------------------------------------
+// GATHER -> AAML_LAYERNORM fusion: when the full ADD operand (input 0) of a
+// fused LayerNorm is GATHER(table, ids) along axis 0 (the word embedding),
+// used only by the LayerNorm and quantized like the table, the op takes the
+// table as input 0 and the int32 ids as input 14: row r of the operand is
+// table row ids[r].  GATHER only copies bytes, so this is exact.
+// ---------------------------------------------------------------------------
+static int FuseGatherIntoLayerNorm() {
+  RebuildLive();
+  std::set<int> graph_out(G->outputs.begin(), G->outputs.end());
+  int n = 0;
+  for (auto& kv : insert_before) {
+    for (auto& opp : kv.second) {
+      OperatorT& ln = *opp;
+      if (ln.opcode_index != ln_opcode || ln.inputs.size() != 14) continue;
+      const int x = ln.inputs[0];
+      const int g = LiveProducer(x);
+      if (g < 0 || Code(g) != BuiltinOperator_GATHER) continue;
+      const OperatorT& go = *G->operators[g];
+      const GatherOptionsT* opt = go.builtin_options.AsGatherOptions();
+      if (!opt || opt->axis != 0 || opt->batch_dims != 0 || go.inputs.size() != 2) continue;
+      const int tab = go.inputs[0], ids = go.inputs[1];
+      if (!IsConst(tab) || !Int8(tab) || !Int8(x) || T(ids)->type != TensorType_INT32) continue;
+      if (graph_out.count(x) || live_cons[x].size() != 1) continue;  // only the LN (-1)
+      if (T(tab)->shape.size() != 2 || T(tab)->shape[1] != T(x)->shape.back()) continue;
+      int xe = 1, ie = 1;
+      for (int d : T(x)->shape) xe *= d;
+      for (int d : T(ids)->shape) ie *= d;
+      if (xe != ie * T(tab)->shape[1]) continue;
+      if (Scale(tab) != Scale(x) || Zp(tab) != Zp(x)) continue;
+      ln.inputs[0] = tab;
+      ln.inputs.push_back(ids);
+      removed.insert(g);
+      ++n;
+      RebuildLive();
+    }
+  }
+  return n;
+}
+
+// ---------------------------------------------------------------------------
 // MUL -> SOFTMAX fusion: the attention scale y = MUL(x, c) with a constant
 // scalar c, read only by SOFTMAX, becomes a 256-entry int8 table y = T[x]
 // (computed with the reference MUL arithmetic) passed as SOFTMAX input 1 with
@@ -786,7 +827,7 @@ static void Compact() {
 int main(int argc, char** argv) {
   CHECK(argc >= 3, "usage: rewrite_model in.tflite out.tflite [--no-const-attn] [--no-cls]");
   bool do_const = true, do_cls = true, do_ident = true, do_ln = true, do_reshape = true,
-       do_addln = true, do_smxmul = true, do_bmmfold = true;
+       do_addln = true, do_smxmul = true, do_bmmfold = true, do_gatherln = true;
   for (int i = 3; i < argc; ++i) {
     if (!strcmp(argv[i], "--no-const-attn")) do_const = false;
     else if (!strcmp(argv[i], "--no-cls")) do_cls = false;
@@ -796,6 +837,7 @@ int main(int argc, char** argv) {
     else if (!strcmp(argv[i], "--no-add-ln")) do_addln = false;
     else if (!strcmp(argv[i], "--no-softmax-mul")) do_smxmul = false;
     else if (!strcmp(argv[i], "--no-bmm-fold")) do_bmmfold = false;
+    else if (!strcmp(argv[i], "--no-gather-ln")) do_gatherln = false;
   }
   std::ifstream f(argv[1], std::ios::binary);
   std::vector<char> buf((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
@@ -819,6 +861,8 @@ int main(int argc, char** argv) {
   if (do_ident) printf("identity / dead ops removed: %d\n", RemoveIdentityOps());
   if (do_ln) printf("layernorms fused: %d\n", FuseLayerNorms());
   if (do_ln && do_addln) printf("ADDs fused into layernorms: %d\n", FuseAddIntoLayerNorm());
+  if (do_ln && do_addln && do_gatherln)
+    printf("GATHERs fused into layernorms: %d\n", FuseGatherIntoLayerNorm());
   if (do_smxmul) printf("MULs fused into softmax: %d\n", FuseMulIntoSoftmax());
   if (do_reshape) printf("reshapes folded into transposes: %d\n", FoldReshapes());
   if (do_bmmfold) printf("transposes folded into batch matmuls: %d\n", FoldTransposesIntoBmm());

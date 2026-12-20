@@ -20,7 +20,9 @@
 // int32 tables in three block RAMs (npu_ln_pair), the rest in LUTRAM. One
 // DMA command loads the small-table block per job; rows stream through the
 // shared AXI read DMA (up to 4 bytes per beat) and leave as 16-byte write
-// segments.
+// segments. With `gather`, X row r starts at x_addr + off[r] (a fused
+// embedding GATHER: off[r] = id * row bytes, written by the CPU into the
+// small-table block); an offset above gather_max ends the job with an error.
 module npu_ln (
     input  wire clk, rst_n,
     input  wire start,              // one cycle; the job inputs hold until done
@@ -28,9 +30,11 @@ module npu_ln (
     output wire idle,
     output reg  done,               // one cycle; `error` valid with it
     output reg  error,              // a row's variance has no RSQRT (rsqok = 0)
+    output reg  gather_error,       // with error: a row offset > gather_max
 
     // Job (descriptor fields).
-    input  wire fused,
+    input  wire fused, gather,
+    input  wire [31:0] gather_max,  // largest valid X row offset (gather)
     input  wire [31:0] x_addr, o_addr, y_addr, small_addr,
     input  wire [31:0] rows,
     input  wire [31:0] n,           // 1..512
@@ -65,14 +69,16 @@ module npu_ln (
     // Small-table block at small_addr, in 1 KB regions: thr1 (256 int32),
     // thr2 (256 int32), {rsqtab (256 int8), rsqok (256 uint8), idx (n uint8,
     // the s1 entry of column c)}, then the regions R_* below (256 int32
-    // each; a threshold table's entry 0 is unused). The X regions come last
-    // and are loaded only for a fused job.
+    // each; a threshold table's entry 0 is unused). The X regions are loaded
+    // only for a fused job, the row offsets (R_GO, one int32 per row) only
+    // for a gather job.
     localparam [15:0] SM_THR2 = 16'd1024, SM_RSQ = 16'd2048, SM_OK = 16'd2304,
                       SM_IDX = 16'd2560, SM_Q = 16'd3072,
-                      SM_BYTES = 16'd10240, SM_BYTES_FUSED = 16'd13312;
+                      SM_BYTES = 16'd10240, SM_BYTES_FUSED = 16'd13312,
+                      SM_BYTES_GATHER = 16'd14336;
     localparam [3:0] R_S1 = 4'd3, R_S2 = 4'd4, R_ST = 4'd5, R_MT = 4'd6,
                      R_A1 = 4'd7, R_A2 = 4'd8, R_AT = 4'd9,
-                     R_X1 = 4'd10, R_X2 = 4'd11, R_XT = 4'd12;
+                     R_X1 = 4'd10, R_X2 = 4'd11, R_XT = 4'd12, R_GO = 4'd13;
 
     reg [3:0]  cq_dest [0:3];
     reg [31:0] cq_addr [0:3];
@@ -111,12 +117,18 @@ module npu_ln (
     reg [3:0] sm_reg;
     reg [7:0] sm_k;
     reg [29:0] sm_val;
+    reg [31:0] sm_word;
     always @(posedge clk) begin
         sm_we <= rst_n && !abort && rd_fire && dest == D_SMALL && pos >= SM_Q;
         sm_reg <= pos[13:10];
         sm_k <= pos[9:2];
         sm_val <= rd_pack[29:0];
+        sm_word <= rd_pack;
     end
+    // Gather row offsets (rows <= 125).
+    (* ram_style = "distributed" *) reg [31:0] goff [0:127];
+    always @(posedge clk)
+        if (sm_we && sm_reg == R_GO && !sm_k[7]) goff[sm_k[6:0]] <= sm_word;
 
     always @(posedge clk) begin
         if (!rst_n || abort) begin
@@ -357,6 +369,8 @@ module npu_ln (
     reg b_loaded;              // a one-row `other` stays in bank 0 of b
     wire one_other = o_stride == 0;
     wire [8:0] n_last = n[8:0] - 9'd1;
+    wire [31:0] goff_q = goff[rows_l[6:0]];
+    wire goff_bad = goff_q > gather_max;
     wire [9:0] l_rem = n[9:0] - l_off;
     wire [9:0] l_len = l_rem > PIECE ? PIECE : l_rem;
     wire l_lastp = l_rem <= PIECE;
@@ -429,7 +443,7 @@ module npu_ln (
             r1_req = 1'b1;
             r1_dest = D_SMALL;
             r1_addr = small_addr;
-            r1_len = fused ? SM_BYTES_FUSED : SM_BYTES;
+            r1_len = gather ? SM_BYTES_GATHER : fused ? SM_BYTES_FUSED : SM_BYTES;
             r1_base = 16'd0;
         end else if (jstate == J_RUN && ls == L_A && ld_room) begin
             r1_req = 1'b1;
@@ -544,6 +558,7 @@ module npu_ln (
             o_run <= 1'b0;
             seg_valid <= 1'b0;
             error <= 1'b0;
+            gather_error <= 1'b0;
             a_v <= 0;
             w1_v <= 0;
             v <= 0;
@@ -639,6 +654,7 @@ module npu_ln (
             case (jstate)
                 J_IDLE: if (start) begin
                     error <= 1'b0;
+                    gather_error <= 1'b0;
                     rows_l <= 0; rows_p <= 0; rows_out <= 0;
                     pb <= 1'b0;
                     xb1 <= 2'd0; xb2 <= 2'd3;
@@ -663,9 +679,10 @@ module npu_ln (
                     ps <= P_IDLE;
                     jstate <= J_IDLE;
                 end
-                // A row's variance has no RSQRT: queue nothing more, let the
-                // output pass finish the rows before it and the loads in
-                // flight drain, then report.
+                // A row's variance has no RSQRT, or a gather row offset is
+                // out of range: queue nothing more, let the output pass
+                // finish the rows before it and the loads in flight drain,
+                // then report.
                 J_ERR: if (!o_run && !seg_valid && !loads_pending) begin
                     error <= 1'b1;
                     done <= 1'b1;
@@ -680,9 +697,18 @@ module npu_ln (
                 // used its bank (two rows back).
                 L_WAIT: if (rows_l == rows) ls <= L_IDLE;
                 else if (rows_l <= rows_p + 1) begin
-                    lb <= rows_l[0];
-                    l_off <= 10'd0;
-                    ls <= L_A;
+                    if (gather && goff_bad) begin
+                        gather_error <= 1'b1;
+                        ls <= L_IDLE;
+                        ps <= P_IDLE;
+                        s2 <= S2_IDLE;
+                        jstate <= J_ERR;
+                    end else begin
+                        if (gather) xp <= x_addr + goff_q;
+                        lb <= rows_l[0];
+                        l_off <= 10'd0;
+                        ls <= L_A;
+                    end
                 end
                 // Pass 1 may start on the row with its first piece, so the
                 // row's a and b counts are cleared together here.
