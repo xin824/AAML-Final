@@ -652,6 +652,8 @@ wire        mem_writeback_valid;
 wire        mem_busy;
 
 wire [31:0] dcache_in_value_i;
+wire [31:0] dcache_way0_value, dcache_way1_value;  // dcache_in_value_i before its way select
+wire        dcache_way1;
 wire        dcache_in_valid_i;
 wire        dcache_hit_o;
 
@@ -680,6 +682,8 @@ MEM m_MEM (
     .dcache_invalidate_o (mem_dcache_invalidate), .dcache_writeback_o  (mem_dcache_writeback),
     .dcache_clean_all_o  (mem_dcache_clean_all), .dcache_clean_done_i (dcache_clean_done),
     .dcache_resp_data_i  (dcache_in_value_i), .dcache_resp_valid_i (dcache_in_valid_i),
+    .dcache_resp_w0_i    (dcache_way0_value), .dcache_resp_w1_i    (dcache_way1_value),
+    .dcache_resp_way1_i  (dcache_way1),
     .dcache_hit_i        (dcache_hit_o),
 
     .cdma_addr_o (cdma_addr), .cdma_data_o  (cdma_wdata),
@@ -761,6 +765,7 @@ dcache_pro m_dcache (
     .cpu_data_i        (dc_data), .mask_i            (dc_mask), .cpu_req_wr        (dc_wr),
     .cpu_req_rd        (dc_rd), .cpu_data_o        (dcache_in_value_i), .dcache_rdy_o      (dc_rdy),
     .dcache_data_vld_o (dcache_in_valid_i), .d_exception       (), .hit_o             (dcache_hit_o), .invalidate_i      (dc_invalidate),
+    .cpu_data_w0_o     (dcache_way0_value), .cpu_data_w1_o     (dcache_way1_value), .way1_o            (dcache_way1),
     .flush_i           (dc_flush), .writeback_i       (dc_writeback), .mem_addr          (dbus_rm_addr),
     .clean_all_i       (dc_clean_all), .clean_done_o      (dc_clean_done),
     .range_flush_i     (dc_range_flush), .range_lo_i        (dc_range_lo), .range_hi_i        (dc_range_hi),

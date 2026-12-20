@@ -30,7 +30,7 @@ C 填寫 descriptor，NPU 自行讀取。格式是 24 個 little-endian 32-bit w
 | Word | 內容 |
 | --- | --- |
 | 0 | 版本，固定為 1 |
-| 1 | Flags：bit 0 為 W 的 DDR layout（0 = `[N][K]`，1 = `[K][N]`）；bit 1 為 Qparams 記錄數（0 = 共用一筆，1 = 每個輸出欄一筆）；bit 2 為 1 時是 LAYERNORM 工作、bit 4 為 1 時是 SOFTMAX 工作（見下表）；其餘為 0 |
+| 1 | Flags：bit 0 為 W 的 DDR layout（0 = `[N][K]`，1 = `[K][N]`）；bit 1 為 Qparams 記錄數（0 = 共用一筆，1 = 每個輸出欄一筆）；bit 2 為 1 時是 LAYERNORM 工作、bit 4 為 1 時是 SOFTMAX 工作（見下表）；bit 6 為 X 重用許可（只用於 FC/BMM，見第 5 節「X 重用」）；其餘為 0 |
 | 2–5 | 依序為 X、W、Y、Qparams 的位址 |
 | 6–9 | 依序為 `M, N, K, batch_count` |
 | 10–12 | 依序為 X、W、Y 的 row stride；W 依實體 layout 解讀 |
@@ -113,6 +113,8 @@ A 依[模板的 MultiplyByQuantizedMultiplier](./tflite-micro/tensorflow/lite/ke
 
 **FC 在 M≥32 時改成 X 常駐。** 整個 X（M≤125 列，每列 K bytes）只載入一次，放進 W 緩衝當成它的欄；W 的列每 7 個一組（7 個輸出特徵）連同這 7 筆 Qparams 依序流經 X slots。這時 microtile 的列是輸出特徵、欄是 token，結果逐欄讀出，同一個 token 的 7 個特徵是 Y 中連續的 bytes。X 和 W 都只從 DDR 讀一次；W 常駐時 X 要每個 W slab 重讀一次，K=2048 的 FFN2 因此受頻寬限制。運算和捨入完全相同，只是排程方向不同。
 
+**X 重用（flags bit 6）。** 一個成功完成的 X 常駐 FC（K≤512，整個 X 都在 W slot 0）結束後，W slot 0 仍是它的 X；LayerNorm 工作的輸出段每送出一個 Y byte，也把它寫進 W slot 0（第 r 列是第 r 欄，欄長依 n 決定，和 FC 以 K=n 載入時的位置相同）。Dispatcher 在 `DONE` 時記下一個 tag：這些列在 DDR 的起點、row stride、列數和每列 bytes（LayerNorm 記 Y；FC 記 X，且只在 Y 與 X 的範圍不重疊時記）。tag 只從一個工作的 `DONE` 保留到下一個 `START`：任何工作受理時先把 tag 清掉，所以中間有其他工作、工作失敗或 descriptor 錯誤都會讓它失效。下一個工作若是 X 常駐 FC、flags bit 6 為 1，且 X 的起點、row stride、M、K 都和 tag 相同，就不載入 X，直接用 W slot 0 中的列（只讀 W 與 Qparams）。bit 6 是 C 的保證：自上一個工作 `DONE` 以來，CPU 沒有寫過這些 bytes。Driver 只在「上一個成功的 NPU 工作屬於緊接在前的 operator，且這是本 operator 的第一個工作」時設 bit 6（TFLM 的 profiler hook 回報 operator 邊界；兩個 operator 之間 TFLM 不寫 tensor，四個 kernel 在 `npu_run` 前後也不寫；每次 `Invoke` 前寫入模型輸入時另設 barrier）；沒有 operator 邊界資訊時永遠不設，退回原本的載入。BERT 每次推論有 17 個工作省下 X 的載入（125×512 時 64 KB）：15 個是 LayerNorm 之後的第一個 FC，2 個是緊接在前一個 FC 之後、使用同一 X 的 FC。Verilator 中 40×64×512 的 FC 從 20,382 降到 13,416 cycles。
+
 **LayerNorm 引擎（B，`npu_ln.v`）。** LAYERNORM 工作不用 PE。殘差 ADD、SUB、`MUL(x, t127)`、最終 ADD 四步各由一個量化單元算出：兩個 256 項的 int32 運算元表放在一塊 block RAM（`npu_ln_pair`，下一個 cycle 給出兩項），相加（`MUL` 用一個 9×9 乘法）後進入 8 級管線化的門檻二分搜尋（`npu_ln_q`，第 j 級用自己 LUTRAM 中的 2^j 個門檻），每 cycle 可接受一個輸入。工作開始時只用一個 DMA 命令讀入 13 KB 的小表區塊（原本要讀 4 張 64 KB 表，約 5 萬 cycles）。每列依序：讀 X／other 經 QX 得 x 並加總 → 門檻二分搜尋得 mean → 讀該 mean 的 SQDIFF 列、每 cycle 4 個元素加總 → 二分搜尋得 variance 與 r → 讀該 r 的 `MUL(r, gamma)` 列 → 每 cycle 1 個元素經 QS、QM、QA 輸出 Y。mean 與 r 和上一列相同時不重讀該列的表。gather 工作的列偏移隨小表區塊載入，存在 LUTRAM；載入端開始一列時用 `X + off[r]` 取代 `X + r × stride`，並檢查 `off[r] ≤ gather_max`。GEMM 與 LayerNorm 共用讀寫 DMA，兩種工作不會同時執行。
 
 LayerNorm 引擎以列為單位分成三段管線，同時處理三列：載入端以 64-byte 為單位讀第 r+2 列的 X／other（最多 4 筆、256 bytes 在途：板上讀取來回約 80 cycles，只有 2 筆時，含殘差 ADD 的一列（X 與 other 共 1 KB）要約 640 cycles 才讀完，比輸出段每列的 n+23 cycles 慢），第一段在資料到達時就經 QX（11 級）、加總並寫入 x；第二段對第 r+1 列做 mean 搜尋、讀 SQDIFF 列並加總、variance／r 搜尋、讀 `MUL(r, gamma)` 列；輸出段對第 r 列每 cycle 處理一個元素（22 級：QS 與 QM 並行，再接 QA），寫出 Y。a/b 列緩衝、t7／t9 列和 SQDIFF 標記各有兩組，x 有三組，各段只在交接時切換；輸出段因寫入反壓暫停時整條管線一起暫停，第一段的 QX 不受影響。第二段的表列讀取優先於載入端使用讀 DMA。Verilator 中 125×512 的工作從 159,702 降到 73,272 cycles；板上 test 0 的 15 個 LN 工作有 14 個在 73.2K–78.0K cycles。
@@ -159,6 +161,7 @@ walk 寫回失敗時，`STATUS` 回報 `ERROR`，原因碼 4。
 - **直接輪詢**：C 在 `START` 後只查 `STATUS`，`DONE` 前不讀寫 Y 覆蓋的 cache lines，也不修改 X、W、descriptor 或 Qparams。Y 不必 32-byte 對齊，可直接用 tensor arena 中的緊密輸出，不另做對齊複製。
 - **重疊執行**：C 必須讓 Y 的起始位址對齊 32 bytes，把整塊 Y 的**配置大小**向上補到 32 bytes 的倍數，並保留末端的補齊空間，不與其他資料共用 cache line。這不是補每一列，也不改 M/N 或 row stride。從 `START` 受理到 `DONE`，CPU 只做不依賴 Y、且不碰 Y 所在 cache lines 的工作；也不覆寫 NPU 正在用的輸入、descriptor 或 Qparams。
 - 32-byte 對齊是 C 選擇重疊執行時的配置規則，不加硬體 mode bit。唯讀模型權重不用為了 cache line 重搬。
+- **X 重用（bit 6）**：C 設 bit 6 時，保證從上一個工作 `DONE` 到這次 `START` 之間沒有寫過 X 的任何 byte（見第 5 節）；否則必須清掉 bit 6。硬體無法察覺這段期間 CPU 的寫入。
 
 ## 7. 可嘗試的其他方向（不屬於 v1）
 

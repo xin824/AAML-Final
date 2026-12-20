@@ -55,6 +55,10 @@ extern "C" {
 #define NPU_FLAG_LN_ADD (1u << 3)     // LAYERNORM: x = ADD(X row, other row)
 #define NPU_FLAG_SOFTMAX (1u << 4)    // softmax job, see NpuSoftmaxParams
 #define NPU_FLAG_LN_GATHER (1u << 5)  // LAYERNORM: X row r at X + off[r]
+// FC/BMM: the CPU wrote no byte of X since the previous job's DONE, so the
+// NPU may take X from its W buffer if that job left exactly these rows there
+// (DESIGN.md, X reuse). npu_run sets or clears it on every job.
+#define NPU_FLAG_X_REUSE (1u << 6)
 
 // Descriptor word indices
 enum {
@@ -213,7 +217,18 @@ int npu_desc_build(NpuDesc* d, const NpuGemmParams* p, const void* w,
 
 // Sets the X/Y (and W, if w != NULL) addresses, issues START and polls STATUS
 // until DONE.  Returns 0 on success; on failure prints the reason, returns -1.
+// It sets NPU_FLAG_X_REUSE on an FC/BMM job only when the last NPU job
+// succeeded in the operator just before this one and this is the operator's
+// first job: TFLM runs nothing else in between, and the kernels write no
+// tensor byte around npu_run, so the CPU wrote nothing the NPU reads.
 int npu_run(NpuDesc* d, const void* x, const void* w, void* y);
+
+// X reuse bookkeeping. npu_op_begin: an operator starts (the TFLM profiler
+// hook calls it, op_profiler.h). npu_reuse_barrier: the CPU is about to write
+// NPU-visible data outside an operator (e.g. the model inputs before Invoke).
+// Without npu_op_begin calls no job ever sets NPU_FLAG_X_REUSE.
+void npu_op_begin(void);
+void npu_reuse_barrier(void);
 
 // Builds a LAYERNORM descriptor; run it with npu_run(d, x, other (or x), y).
 // Returns -1 (without a message) if the NPU cannot run this shape or a table
@@ -234,6 +249,7 @@ void npu_set_trace(int on);
 typedef struct {
   uint32_t jobs;
   uint32_t busy_retries;
+  uint32_t x_reuse;  // jobs started with NPU_FLAG_X_REUSE
   uint64_t macs;
 } NpuStats;
 const NpuStats* npu_stats(void);

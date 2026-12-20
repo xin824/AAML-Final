@@ -26,6 +26,13 @@
 // never overlap.
 // A SOFTMAX descriptor (flags bit 4) runs npu_softmax.v the same way; it uses
 // the GEMM's requantization pipeline for its multiplications.
+// X reuse (flags bit 6, DESIGN.md): a successful X-stationary FC (K <= 512)
+// leaves its activations in W slot 0, and a successful LayerNorm writes its
+// Y there as well (npu_ln wb_*). The tag below names that block of DDR rows;
+// the next job, if it is an X-stationary FC whose descriptor sets bit 6 and
+// whose X is exactly that block, skips the activation load. The tag lives
+// only from a job's DONE to the next START: every other outcome drops it.
+// Bit 6 is the driver's promise that the CPU wrote none of those bytes since.
 module npu_dispatch (
     input  wire clk, rst_n,
     input  wire [31:0] rs1, rs2, funct7,
@@ -100,8 +107,10 @@ module npu_dispatch (
     // kw_log, slab_log, slab_cols, xs and sparse_x depend on descriptor
     // fields only, so they are registered (timing): a job uses them from
     // T_CHECK on, several cycles after those words were written.
-    wire [3:0] kw_log_c = k <= 64 ? 4'd4 : k <= 128 ? 4'd5 : k <= 256 ? 4'd6 :
-                          k <= 512 ? 4'd7 : k <= 1024 ? 4'd8 : 4'd9;
+    // A LAYERNORM job writes its Y rows into the W buffer as columns of n bytes.
+    wire [31:0] kk = ln_mode ? n : k;
+    wire [3:0] kw_log_c = kk <= 64 ? 4'd4 : kk <= 128 ? 4'd5 : kk <= 256 ? 4'd6 :
+                          kk <= 512 ? 4'd7 : kk <= 1024 ? 4'd8 : 4'd9;
     wire [3:0] slab_log_c = kw_log_c <= 4'd7 ? 4'd8 : kw_log_c == 4'd8 ? 4'd7 : 4'd6;
     reg [3:0] kw_log, slab_log;
     reg [8:0] slab_cols;
@@ -181,7 +190,7 @@ module npu_dispatch (
         desc[22] == 0 && desc[23] == 0;
 
     wire static_valid = sm_mode ? sm_static : ln_mode ? ln_static :
-        desc[0] == 1 && desc[1][31:2] == 0 && desc[5][1:0] == 0 &&
+        desc[0] == 1 && desc[1][31:7] == 0 && desc[1][5:2] == 0 && desc[5][1:0] == 0 &&
         desc[21] == 0 && desc[22] == 0 && desc[23] == 0 &&
         m >= 1 && m <= 125 &&
         (n == 2 || n == 64 || n == 125 || n == 512 || n == 2048) &&
@@ -209,6 +218,19 @@ module npu_dispatch (
     reg [63:0] mul_acc, mul_a;
     reg [31:0] mul_b;
     reg [31:0] y_last;      // Last byte address of Y's bounding range.
+    reg [31:0] x_last;      // The same for X (matrix jobs).
+    reg xy_apart;           // X and Y ranges share no byte.
+
+    // X reuse tag (see the header): W slot 0 holds the rows of xt_k bytes at
+    // xt_addr + r * xt_stride, r < xt_m, exactly as DDR has them now.
+    reg xt_valid, xt_hold;  // xt_hold: xt_valid when this job started
+    reg [31:0] xt_addr, xt_stride;
+    reg [6:0] xt_m;
+    reg [9:0] xt_k;
+    reg x_reuse;            // this job takes its activations from W slot 0
+    wire x_reuse_c = xs && kw_log <= 4'd7 && desc[1][6] && xt_hold &&
+                     xt_addr == desc[2] && xt_stride == x_stride &&
+                     {25'b0, xt_m} == m && {22'b0, xt_k} == k;
 
     reg [31:0] t_base, t_rows, t_rstride, t_bytes, t_bstride, t_count;
     always @* begin
@@ -258,6 +280,10 @@ module npu_dispatch (
     wire [15:0] ln_cmd_len;
     wire [4:0] ln_seg_len;
     wire [127:0] ln_seg_data;
+    wire ln_wb_valid;
+    wire [6:0] ln_wb_row;
+    wire [8:0] ln_wb_col;
+    wire [7:0] ln_wb_byte;
 
     reg sm_start;
     wire sm_idle, sm_done, sm_cmd_valid, sm_rd_ready, sm_seg_valid;
@@ -444,6 +470,12 @@ module npu_dispatch (
         endcase
     end
     wire s_fire = sink_on && rd_out_valid && rd_out_ready;
+    // The X/W slot writes, equal to s_fire && s_type == TAG_X/W (a matrix job
+    // is the only one that issues spans), without rd_out_ready: its Qparams
+    // check sits on a long path from the read FIFO to the bank enables.
+    wire gemm_sink = sink_on && rd_out_valid && !ln_mode && !sm_mode;
+    wire x_fire = gemm_sink && s_type == TAG_X && x_ready;
+    wire w_fire = gemm_sink && s_type == TAG_W && w_ready;
     // X rows and untransposed W rows go to one bank at consecutive k: take
     // up to 4 bytes per cycle.  Transposed W spreads a span over the column
     // banks: 4 bytes (columns) per cycle when its words are aligned
@@ -527,14 +559,19 @@ module npu_dispatch (
 
     npu_gemm engine (
         .clk(clk), .rst_n(rst_n), .kw_log(kw_log), .sparse_x(sparse_x),
-        .x_valid(s_fire && s_type == TAG_X), .x_slot(s_slot),
+        .x_valid(x_fire), .x_slot(s_slot),
         .x_row(s_row[2:0]), .x_k(s_idx[10:0]), .x_data(rd_pack), .x_cnt(rd_cnt),
         .x_ready(x_ready),
-        .w_valid(s_fire && s_type == TAG_W), .w_slot(s_slot),
-        .w_col(transposed_w ? s_idx[7:0] : s_row[7:0]),
-        .w_k(transposed_w ? s_row[10:0] : s_idx[10:0]),
-        .w_data(rd_pack), .w_cnt(rd_cnt),
-        .w_spread(transposed_w && tw_multi),
+        // A LAYERNORM job's Y bytes (no DMA data then): row r is column r of
+        // W slot 0, one byte per cycle; the engine is idle, so w_ready is 1.
+        .w_valid(w_fire || (ln_run && ln_wb_valid)),
+        .w_slot(!ln_run && s_slot),
+        .w_col(ln_run ? {1'b0, ln_wb_row} : transposed_w ? s_idx[7:0] : s_row[7:0]),
+        .w_k(ln_run ? {2'b0, ln_wb_col} : transposed_w ? s_row[10:0] : s_idx[10:0]),
+        // One byte (w_cnt 1) is taken from w_data[7:0].
+        .w_data({rd_pack[31:8], ln_run ? ln_wb_byte : rd_pack[7:0]}),
+        .w_cnt(ln_run ? 3'd1 : rd_cnt),
+        .w_spread(!ln_run && transposed_w && tw_multi),
         .w_ready(w_ready),
         .q_valid(sink_on && s_type == TAG_Q && rd_out_valid && q_word == 2 && q_good),
         .q_slot(s_slot), .q_col(q_col), .q_bias(q_bias), .q_mult(q_mult),
@@ -586,7 +623,8 @@ module npu_dispatch (
         .rd_valid(rd_out_valid && ln_run), .rd_ready(ln_rd_ready),
         .rd_cnt(rd_cnt), .rd_pack(rd_pack), .rd_last(rd_out_last),
         .seg_valid(ln_seg_valid), .seg_ready(seg_ready && ln_run),
-        .seg_addr(ln_seg_addr), .seg_len(ln_seg_len), .seg_data(ln_seg_data)
+        .seg_addr(ln_seg_addr), .seg_len(ln_seg_len), .seg_data(ln_seg_data),
+        .wb_valid(ln_wb_valid), .wb_row(ln_wb_row), .wb_col(ln_wb_col), .wb_byte(ln_wb_byte)
     );
 
     reg [127:0] row_next;
@@ -624,6 +662,9 @@ module npu_dispatch (
             ln_finished <= 1'b0;
             w_phase <= WP_DONE;
             x_run <= 0;
+            xt_valid <= 1'b0;
+            xt_hold <= 1'b0;
+            x_reuse <= 1'b0;
         end else begin
             ln_start <= 1'b0;
             sm_start <= 1'b0;
@@ -825,6 +866,8 @@ module npu_dispatch (
             // ---------------- job sequence
             case (state)
                 T_IDLE: if (start_job) begin
+                    xt_hold <= xt_valid;
+                    xt_valid <= 1'b0;
                     job_status <= BUSY;
                     descriptor_addr <= rs1;
                     err_code <= 0;
@@ -864,6 +907,7 @@ module npu_dispatch (
                 T_CHECK: case (chk_step)
                 CK_FIELDS: begin
                     fields_ok <= static_valid;
+                    x_reuse <= x_reuse_c;
                     chk_step <= CK_VERDICT;
                 end
                 CK_VERDICT: if (fields_ok) chk_step <= CK_LOAD;
@@ -895,6 +939,7 @@ module npu_dispatch (
                     job_status <= BAD_DESCRIPTOR;
                     state <= T_IDLE;
                 end else begin
+                    if (chk_tensor == 2'd0) x_last <= chk_end[31:0] - 32'd1;
                     if (chk_tensor == 2'd2) y_last <= chk_end[31:0] - 32'd1;
                     chk_sum <= 0;
                     chk_term <= 0;
@@ -905,7 +950,9 @@ module npu_dispatch (
                         ln_start <= ln_mode;
                         sm_start <= sm_mode;
                         ln_finished <= 1'b0;
-                        w_phase <= ln_mode || sm_mode ? WP_DONE : WP_W;
+                        // X reuse: the activations are already in W slot 0.
+                        w_phase <= ln_mode || sm_mode || x_reuse ? WP_DONE : WP_W;
+                        xy_apart <= y_last < desc[2] || desc[4] > x_last;
                         w_batch <= 0; w_left <= n[11:0]; w_row <= 0;
                         // X-stationary: the W walker loads the activations
                         // and the X walker the weight rows.
@@ -920,8 +967,8 @@ module npu_dispatch (
                         x_row_ptr <= xs ? desc[3] : desc[2];
                         x_q_ptr <= desc[5];
                         x_qnext <= 0;
-                        g_wseq <= 0; g_xseq <= 0;
-                        w_loaded <= 0; x_loaded <= 0;
+                        g_wseq <= {31'b0, x_reuse}; g_xseq <= 0;
+                        w_loaded <= {31'b0, x_reuse}; x_loaded <= 0;
                         w_consumed <= 0; x_consumed <= 0;
                         c_xseq <= 0; c_wseq <= 0; x_rel_pending <= 0;
                         ctx_rd <= 0; ctx_wr <= 0; ctx_count <= 0;
@@ -957,6 +1004,15 @@ module npu_dispatch (
                 end
                 T_POST: if (coh_ack) begin
                     coh_req <= 0;
+                    // DONE: W slot 0 holds this job's activations (X-stationary,
+                    // K <= 512, Y apart from X) or its LayerNorm Y.
+                    if (err_code == 0 && !coh_err) begin
+                        xt_valid <= ln_mode || (xs && kw_log <= 4'd7 && xy_apart);
+                        xt_addr <= ln_mode ? desc[4] : desc[2];
+                        xt_stride <= ln_mode ? y_stride : x_stride;
+                        xt_m <= m[6:0];
+                        xt_k <= ln_mode ? n[9:0] : k[9:0];
+                    end
                     job_status <= err_code != 0 ? err_code :
                                   coh_err ? COHERENCE_ERROR : DONE;
                     state <= T_IDLE;

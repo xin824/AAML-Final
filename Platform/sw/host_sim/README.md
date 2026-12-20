@@ -24,6 +24,9 @@ make -j$(nproc)          # 第一次約 1 分鐘；修改 tflm_patches 後再 ma
 3. `./build/host_sim -q -r 30 --cmp ref/original_r30.bin [-m 新模型]`
 4. 必須顯示 `BIT-EXACT`，hidden testcase 才有保障
 
+軟體 NPU 模型也模擬 X 重用（`DESIGN.md` §5）：結尾的 `npu: X reuse ...` 列出 driver 要求重用的工作數、
+實際重用的工作數，以及重用時 DDR 中的 X 已被 CPU 改過的次數（stale，必須為 0，否則 host_sim 回傳失敗）。
+
 `ref/original_r30.bin` 是原始模型、原始 kernel 的輸出（5 筆 public + seed 1 的 30 筆隨機輸入）。
 
 ## 改寫模型（rewrite_model）
@@ -88,10 +91,13 @@ elementwise ops.  All changes below are bit-exact with the TFLM reference:
 
 ## RV32 instruction-count emulator (`rv_sim.py`)
 
-Runs the firmware ELF in Unicorn (`pip3 install --target ~/.pylib-uc unicorn`),
+Runs the firmware ELF in Unicorn (`pip3 install --target ~/.pylib-uc unicorn numpy`),
 types `t` into the menu, makes `mcycle` return the executed-instruction count
 and executes NPU `START`/`STATUS` (matrix, LAYERNORM and SOFTMAX jobs) with a numpy
-model of `DESIGN.md`.
+model of `DESIGN.md`, including the X reuse tag (flags bit 6): the last line
+counts the jobs that took X from the W buffer and the stale ones, whose DDR X
+the CPU had changed (must be 0; such a job computes with the old X, as the
+hardware would).
 
 ```
 make -C .. BUILD_DIR=$PWD/../../build/sw_prof APP_DEFINES=-DTFLM_OP_PROFILE

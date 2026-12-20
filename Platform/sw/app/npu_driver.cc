@@ -108,6 +108,7 @@ static void diag_case(const char* name, const NpuDesc* base, uint32_t w, uint32_
                       uint32_t ys) {
   g_d_run = *base;
   uint32_t* v = g_d_run.w;
+  v[NPU_D_FLAGS] &= ~NPU_FLAG_X_REUSE;  // the replays rewrite DDR: never reuse
   if (w) v[NPU_D_W_ADDR] = w;
   if (y) v[NPU_D_Y_ADDR] = y;
   if (ys) v[NPU_D_Y_ROW_STRIDE] = ys;
@@ -150,10 +151,20 @@ extern "C" void npu_ddr_diag(void) {
 #endif
 // .data, not .sbss: must not depend on crt0 clearing small zero-init vars.
 static int g_trace __attribute__((section(".data"))) = NPU_TRACE_DEFAULT;
+// X reuse: g_op_seq counts operators (npu_op_begin); g_job_op is g_op_seq of
+// the last job that succeeded, 0 if the last job failed or after a barrier.
+static uint32_t g_op_seq __attribute__((section(".data"))) = 1;
+static uint32_t g_job_op __attribute__((section(".data"))) = 0;
 
 extern "C" {
 
 int npu_enabled(void) { return NPU_ENABLE; }
+
+void npu_op_begin(void) {
+  if (++g_op_seq == 0) g_op_seq = 1;  // 0 is never an operator
+}
+
+void npu_reuse_barrier(void) { g_job_op = 0; }
 
 void npu_set_trace(int on) { g_trace = on; }
 
@@ -276,6 +287,15 @@ int npu_run(NpuDesc* d, const void* x, const void* w, void* y) {
     print_desc("X/W/Y address not usable", d, 0);
     return -1;
   }
+  // X reuse only right after the previous operator's last job (see header).
+  uint32_t flags = d->w[NPU_D_FLAGS] & ~NPU_FLAG_X_REUSE;
+  if (!(flags & (NPU_FLAG_LAYERNORM | NPU_FLAG_SOFTMAX)) && g_job_op != 0 &&
+      g_op_seq == g_job_op + 1) {
+    flags |= NPU_FLAG_X_REUSE;
+    ++g_stats.x_reuse;
+  }
+  d->w[NPU_D_FLAGS] = flags;
+  g_job_op = 0;  // until this job is DONE
   if (g_trace) print_desc("start", d, 0);
 
   // v1 is synchronous, so the NPU should never be busy here; retry anyway.
@@ -324,6 +344,7 @@ int npu_run(NpuDesc* d, const void* x, const void* w, void* y) {
   diag_log(d, prof_cyc);
 #endif
   if (g_trace) printf("npu: done polls=%lu\n", (unsigned long)polls);
+  g_job_op = g_op_seq;
   ++g_stats.jobs;
   g_stats.macs += (uint64_t)d->w[NPU_D_M] * d->w[NPU_D_N] * d->w[NPU_D_K] *
                   d->w[NPU_D_BATCH];

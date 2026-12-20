@@ -35,6 +35,11 @@ module dcache_pro(
 	output reg dcache_data_vld_o,
 	output reg [1:0]d_exception,
 	output hit_o, // combinational hit/miss for this cycle's request -- for the future MEM stage's hit=no-stall/miss=stall logic
+	// cpu_data_o = way1_o ? cpu_data_w1_o : cpu_data_w0_o. MEM formats a load
+	// from both ways' words and takes way1_o last (the tag compare is late).
+	output [31:0] cpu_data_w0_o,
+	output [31:0] cpu_data_w1_o,
+	output way1_o,
 	
 	// MMU interface
 	input invalidate_i,
@@ -156,6 +161,7 @@ module dcache_pro(
 	parameter CL_INV = 11;      // range flush: invalidate the clean in-range ways CL_SCAN found
 
     reg [3:0]cs, ns;
+    (* max_fanout = 16 *) reg idle_q;
 
 	// fence.i whole-cache writeback walk state
 	reg [IDX_W-1:0]walk_idx;
@@ -232,7 +238,7 @@ module dcache_pro(
 			hold_mask        <= 0;
 			hold_match0      <= 0;
             hold_match1      <= 0;end
-		else if(cs == IDLE)begin 
+		else if(idle_q)begin 
 			hold_tag0        <= tag_0;
 			hold_tag1        <= tag_1;
 			hold_cpu_wr      <=  cpu_req_wr;
@@ -253,6 +259,16 @@ module dcache_pro(
             cs <= IDLE;
         else
             cs <= ns;
+    end
+
+    // idle_q == (cs == IDLE) in every cycle. It selects the cache inputs, so
+    // the set index and tag reach the tag/valid LUTRAMs without a decode of
+    // cs in front of the mux (the D-cache hit paths at 80 MHz start at cs).
+    always@(posedge clk or negedge rst_n)begin
+        if(!rst_n)
+            idle_q <= 1'b1;
+        else
+            idle_q <= (ns == IDLE);
     end
     
 	// state transfer //
@@ -395,7 +411,7 @@ module dcache_pro(
     
 	// Define cache input
 	always@(*)begin
-		if(cs == IDLE)begin
+		if(idle_q)begin
 			cache_tag_i = tag_i;
 			cache_idx_i = idx_i;
 			cache_ofs_i = word_ofs_i;
@@ -497,6 +513,15 @@ module dcache_pro(
     always@(*)begin
             cpu_data_o = match1 ? cpu_data_o1 : cpu_data_o0;
     end
+    // Data BRAM writes: cpu_wr[k] == st_pre & match_k | cpu_wr_e[k]. The
+    // store hit goes to the data block as st_pre plus the way's match, so the
+    // tag compare is the last input of the BRAM write enable.
+    wire st_pre = idle_q & ~(flush_i | writeback_i) & ~invalidate_i & cpu_req_wr;
+    wire [1:0] cpu_wr_e = (cs == RECOMP) ? {lru & hold_cpu_wr, ~lru & hold_cpu_wr} : 2'b00;
+
+    assign cpu_data_w0_o = cpu_data_o0;
+    assign cpu_data_w1_o = cpu_data_o1;
+    assign way1_o = match1;
 	
 	always@(posedge clk or negedge rst_n)begin
 		if(!rst_n)
@@ -512,7 +537,9 @@ module dcache_pro(
 	
     way_32Bx512 #(.IDX_W(IDX_W), .TAG_W(TAG_W)) way0(
         .clk(clk),
-        .cpu_wr(cpu_wr[0]),
+        .cpu_wr(cpu_wr_e[0]),
+        .st_pre(st_pre),
+        .st_hit(match0),
         .mem_wr(mem_wr[0]),
 		.wr_vld(wr_vld[0]),
 		.wr_dty(wr_dty[0]),
@@ -533,7 +560,9 @@ module dcache_pro(
     
     way_32Bx512 #(.IDX_W(IDX_W), .TAG_W(TAG_W)) way1(
         .clk(clk),
-        .cpu_wr(cpu_wr[1]),
+        .cpu_wr(cpu_wr_e[1]),
+        .st_pre(st_pre),
+        .st_hit(match1),
         .mem_wr(mem_wr[1]),
 		.wr_vld(wr_vld[1]),
 		.wr_dty(wr_dty[1]),

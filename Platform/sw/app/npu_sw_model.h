@@ -23,6 +23,12 @@ uint32_t npu_sw_gemm(const uint32_t* desc);
 uint32_t npu_sw_layernorm(const uint32_t* desc);  // NPU_FLAG_LAYERNORM jobs
 uint32_t npu_sw_softmax(const uint32_t* desc);    // NPU_FLAG_SOFTMAX jobs
 
+// X reuse (NPU_FLAG_X_REUSE): START emulates the hardware's tag. Counts of
+// jobs that took X from the modelled W buffer, and of those whose DDR X the
+// CPU had changed since (a driver bug: such a job computes with the old X,
+// as the hardware would, and prints a message).
+void npu_sw_model_x_reuse(uint32_t* reused, uint32_t* stale);
+
 // TFLM MultiplyByQuantizedMultiplier (double rounding), standalone copy.
 int32_t npu_requant(int32_t acc, int32_t mult, int32_t shift);
 

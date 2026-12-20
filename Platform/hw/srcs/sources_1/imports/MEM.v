@@ -79,6 +79,9 @@ module MEM
     ,output          dcache_clean_all_o  // fence.i: level request, held until dcache_clean_done_i
     ,input           dcache_clean_done_i
     ,input   [31:0]  dcache_resp_data_i
+    ,input   [31:0]  dcache_resp_w0_i    // dcache_resp_data_i = way1_i ? w1_i : w0_i
+    ,input   [31:0]  dcache_resp_w1_i
+    ,input           dcache_resp_way1_i
     ,input           dcache_resp_valid_i
     ,input           dcache_hit_i
 
@@ -265,24 +268,39 @@ wire mem_fast_sign = reg_mem_ctrl_i[3] & (reg_mem_ctrl_i[1:0] != 2'b11) & reg_me
 wire mem_fast_lb   = (reg_mem_ctrl_i[2:0] == 3'b001) & reg_mem_rd_i;                    // mirrors lsu.v's lb_inst
 wire mem_fast_lh   = (reg_mem_ctrl_i[2:0] == 3'b010) & reg_mem_rd_i;                    // mirrors lsu.v's lh_inst
 
-reg [31:0] mem_fast_value_r;
-always @(*) begin
-    case (reg_mem_mask_i)
-        4'b0001: mem_fast_value_r = {24'b0, dcache_resp_data_i[ 7: 0]};
-        4'b0010: mem_fast_value_r = {24'b0, dcache_resp_data_i[15: 8]};
-        4'b0100: mem_fast_value_r = {24'b0, dcache_resp_data_i[23:16]};
-        4'b1000: mem_fast_value_r = {24'b0, dcache_resp_data_i[31:24]};
-        4'b0011: mem_fast_value_r = {16'b0, dcache_resp_data_i[15: 0]};
-        4'b0110: mem_fast_value_r = {16'b0, dcache_resp_data_i[23: 8]};
-        4'b1100: mem_fast_value_r = {16'b0, dcache_resp_data_i[31:16]};
-        4'b1111: mem_fast_value_r = dcache_resp_data_i;
-        default: mem_fast_value_r = dcache_resp_data_i;
-    endcase
-    if (mem_fast_sign && mem_fast_lh && mem_fast_value_r[15])
-        mem_fast_value_r = {16'hFFFF, mem_fast_value_r[15:0]};
-    else if (mem_fast_sign && mem_fast_lb && mem_fast_value_r[7])
-        mem_fast_value_r = {24'hFFFFFF, mem_fast_value_r[7:0]};
-end
+function [31:0] fast_format(input [31:0] d, input [3:0] mask, input sx_h, input sx_b);
+    reg [31:0] v;
+    begin
+        case (mask)
+            4'b0001: v = {24'b0, d[ 7: 0]};
+            4'b0010: v = {24'b0, d[15: 8]};
+            4'b0100: v = {24'b0, d[23:16]};
+            4'b1000: v = {24'b0, d[31:24]};
+            4'b0011: v = {16'b0, d[15: 0]};
+            4'b0110: v = {16'b0, d[23: 8]};
+            4'b1100: v = {16'b0, d[31:16]};
+            4'b1111: v = d;
+            default: v = d;
+        endcase
+        if (sx_h && v[15])
+            v = {16'hFFFF, v[15:0]};
+        else if (sx_b && v[7])
+            v = {24'hFFFFFF, v[7:0]};
+        fast_format = v;
+    end
+endfunction
+
+// Late way select: the byte/halfword pick and sign extension only need the
+// held mask/opcode and the data words, which are ready long before the tag
+// compare, so format both ways' words and pick the hit way last. Equal to
+// formatting dcache_resp_data_i (= way1 ? w1 : w0).
+wire mem_fast_sx_h = mem_fast_sign & mem_fast_lh;
+wire mem_fast_sx_b = mem_fast_sign & mem_fast_lb;
+(* keep = "true" *) wire [31:0] mem_fast_value_w0 =
+    fast_format(dcache_resp_w0_i, reg_mem_mask_i, mem_fast_sx_h, mem_fast_sx_b);
+(* keep = "true" *) wire [31:0] mem_fast_value_w1 =
+    fast_format(dcache_resp_w1_i, reg_mem_mask_i, mem_fast_sx_h, mem_fast_sx_b);
+wire [31:0] mem_fast_value_r = dcache_resp_way1_i ? mem_fast_value_w1 : mem_fast_value_w0;
 
 // ---- merged completion: single source of truth for Backend_top.v ----
 assign mem_writeback_valid_o = mem_fast_active ? dcache_resp_valid_i :

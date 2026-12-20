@@ -20,10 +20,9 @@ extern "C" void npu_prof_print(void);
 extern "C" void npu_diag_inference_done(void);
 extern "C" void npu_ddr_diag(void);
 #endif
+#include "op_profiler.h"  // NpuOpBoundary (and OpProfiler)
 #ifdef TFLM_OP_PROFILE
 #include <new>
-
-#include "op_profiler.h"
 #endif
 
 extern void reset_profile_state();
@@ -76,8 +75,11 @@ void tflm_run_inference(void) {
                                        sizeof(tensor_arena), nullptr,
                                        &op_profiler);
 #else
+  // Tells the NPU driver where operators start (X reuse, npu_driver.h).
+  NpuOpBoundary op_boundary;
   tflite::MicroInterpreter interpreter(model, resolver, tensor_arena,
-                                       sizeof(tensor_arena));
+                                       sizeof(tensor_arena), nullptr,
+                                       &op_boundary);
 #endif
   if (interpreter.AllocateTensors() != kTfLiteOk) {
     printf("AllocateTensors failed.\n");
@@ -101,6 +103,7 @@ void tflm_run_inference(void) {
     
     model_io_prepare_input(input_0, sample_index);
     model_io_prepare_input(input_1, sample_index);
+    npu_reuse_barrier();  // the CPU just wrote the inputs
 
     printf("Running inference...\n");
 #ifdef TFLM_OP_PROFILE

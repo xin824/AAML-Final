@@ -859,6 +859,198 @@ void MakeDirty(Sim& sim, uint32_t addr, uint32_t bytes) {
 
 }  // namespace
 
+// ---- X reuse (flags bit 6, DESIGN.md). An X-stationary FC (per-column
+// Qparams, M >= 32, K <= 512) or a LayerNorm leaves its rows in W slot 0;
+// the next job, if it is such an FC with bit 6 and exactly those X rows,
+// skips loading them. The tests that expect reuse put other bytes into DDR X
+// after staging (as a CPU write would) and still expect Y of the old rows.
+Fixture XsFc(const Fixture& from, const std::string& name, int m, int n, int k,
+             uint8_t x_xor = 0, uint8_t w_xor = 0) {
+  Fixture f = from;
+  f.name = name;
+  f.fc = true;
+  f.x_offset = f.w_offset = 0;
+  f.m = m;
+  f.n = n;
+  f.k = k;
+  f.x.assign(size_t(m) * k, 0);
+  f.w.assign(size_t(n) * k, 0);
+  for (int r = 0; r < m; ++r)
+    for (int d = 0; d < k; ++d)
+      f.x[r * k + d] = int8_t(from.x[(r % from.m) * from.k + d % from.k] ^ x_xor);
+  for (int c = 0; c < n; ++c)
+    for (int d = 0; d < k; ++d)
+      f.w[c * k + d] = int8_t(from.w[(c % from.n) * from.k + d % from.k] ^ w_xor);
+  f.original_bias.resize(n);
+  return f;
+}
+
+Layout XsLayout(const Fixture& f) {
+  Layout l;
+  l.x = kDdr + 0x1003;
+  l.w = kDdr + 0x100001;
+  l.q = kDdr + 0x300004;
+  l.y = kDdr + 0x310005;
+  l.x_stride = f.k + 3;
+  l.w_stride = f.k + 5;
+  l.y_stride = f.n + 7;
+  return l;
+}
+
+// X words the NPU read since staging.
+int XWordsRead(const Sim& sim, const Layout& l, int m, int k) {
+  int words = 0;
+  for (int r = 0; r < m; ++r)
+    for (uint32_t a = (l.x + r * l.x_stride) & ~3u; a < l.x + r * l.x_stride + k; a += 4)
+      words += sim.reads[(a - kDdr) / 4] != 0;
+  return words;
+}
+
+// Sets descriptor flag bits in DDR (and in job->expected, if given).
+void SetFlags(Sim& sim, uint32_t desc, uint32_t set, Job* job = nullptr) {
+  uint32_t flags = 0;
+  for (int b = 0; b < 4; ++b) flags |= uint32_t(sim.Get(desc + 4 + b)) << (8 * b);
+  sim.PutWord(desc + 4, flags | set);
+  if (job)
+    for (int b = 0; b < 4; ++b) job->expected[desc + 4 + b - kDdr] = sim.Get(desc + 4 + b);
+}
+
+// Stages f_y (W, Qparams, expected Y), then puts x_ddr's rows into DDR X;
+// runs with flags bit 6 if `reuse`. Returns the job's cycles.
+long RunX(Sim& sim, const Fixture& f_y, const std::vector<int8_t>& x_ddr, const Layout& l,
+          bool reuse, bool expect_reuse, const std::string& name) {
+  auto job = Stage(sim, f_y, l);
+  for (int r = 0; r < f_y.m; ++r)
+    for (int d = 0; d < f_y.k; ++d) {
+      const uint32_t addr = l.x + r * l.x_stride + d;
+      sim.Put(addr, uint8_t(x_ddr[r * f_y.k + d]));
+      job.expected[addr - kDdr] = uint8_t(x_ddr[r * f_y.k + d]);
+    }
+  if (reuse) SetFlags(sim, l.desc, 64, &job);
+  Require(sim.Start(l.desc) == kAccepted, name + ": START not accepted");
+  const long begin = sim.cycle;
+  Require(sim.Wait() == kDone, name + ": status");
+  const long cycles = sim.cycle - begin;
+  Check(sim, job, name);
+  const int read = XWordsRead(sim, l, f_y.m, f_y.k);
+  Require(expect_reuse ? read == 0 : read > 0,
+          name + (expect_reuse ? ": X was read again" : ": X was not read"));
+  std::cout << "    " << cycles << " cycles, " << read << " X words read\n";
+  return cycles;
+}
+
+void XReuseTests(Sim& sim, const Fixture& proj, const Fixture& small_fc) {
+  const auto a = XsFc(proj, "x reuse A", 40, 64, 512);
+  const auto a_w2 = XsFc(proj, "x reuse A, other W", 40, 64, 512, 0, 0x33);
+  const auto b = XsFc(proj, "x reuse B", 40, 64, 512, 0x5a);
+  const auto l = XsLayout(a);
+
+  const long load = RunX(sim, a, a.x, l, false, false, "x reuse: A loads its X");
+  // Same rows, another W (Q then K of one LayerNorm output): reused, even
+  // though DDR now holds B's rows; a reuse job keeps the tag for the next.
+  const long reused = RunX(sim, a_w2, b.x, l, true, true, "x reuse: A rows kept, other W");
+  RunX(sim, a, b.x, l, true, true, "x reuse: chained third job");
+  std::cout << "B PASS X reuse saves " << load - reused << " of " << load << " cycles\n";
+  // Bit 6 clear: loads (now B; the tag follows it).
+  RunX(sim, b, b.x, l, false, false, "x reuse: bit 6 clear loads X");
+  // Any difference in X address, row stride, M or K: loads.
+  {
+    auto l2 = l;
+    l2.x += 64;
+    const auto c = XsFc(proj, "c", 40, 64, 512, 0x11);
+    RunX(sim, c, c.x, l2, true, false, "x reuse: other X address loads");
+    auto l3 = l2;
+    l3.x_stride += 4;
+    const auto d = XsFc(proj, "d", 40, 64, 512, 0x22);
+    RunX(sim, d, d.x, l3, true, false, "x reuse: other X row stride loads");
+    const auto e = XsFc(proj, "e", 41, 64, 512, 0x44);
+    RunX(sim, e, e.x, l3, true, false, "x reuse: other M loads");
+    const auto g = XsFc(proj, "g", 41, 64, 125, 0x66);
+    RunX(sim, g, g.x, l3, true, false, "x reuse: other K loads");
+    const auto h = XsFc(proj, "h", 41, 64, 125, 0x77);
+    RunX(sim, g, h.x, l3, true, true, "x reuse: K = 125 rows kept");
+  }
+  // Any other job in between drops the tag.
+  RunX(sim, a, a.x, l, false, false, "x reuse: A again");
+  Run(sim, small_fc, DefaultLayout(small_fc), "W-stationary FC between");
+  RunX(sim, b, b.x, l, true, false, "x reuse: after a W-stationary FC, loads");
+  RunSm(sim, SmLayout{}, "softmax between", 53);
+  RunX(sim, a, a.x, l, true, false, "x reuse: after a softmax, loads");
+  {
+    // An FC whose Y overlaps its X leaves no tag.
+    Stage(sim, b, l);
+    sim.PutWord(l.desc + 16, l.x + 7);
+    Require(sim.Start(l.desc) == kAccepted && sim.Wait() == kDone, "FC with Y over X");
+    RunX(sim, a, a.x, l, true, false, "x reuse: after Y overwrote X, loads");
+  }
+  // A failed job drops the tag.
+  RunX(sim, b, b.x, l, false, false, "x reuse: B again");
+  Stage(sim, b, l);
+  sim.inject_write_error = true;
+  Require(sim.Start() == kAccepted && sim.Wait() == kWriteError, "x reuse: write fault");
+  sim.inject_write_error = false;
+  RunX(sim, a, a.x, l, true, false, "x reuse: after a write fault, loads");
+  // Bit 6 is an FC/BMM flag; bit 7 stays reserved.
+  Stage(sim, a, l);
+  SetFlags(sim, l.desc, 128);
+  Require(sim.Start() == kAccepted && sim.Wait() == kBadDescriptor, "flags bit 7 accepted");
+  {
+    auto job = Stage(sim, small_fc, DefaultLayout(small_fc));
+    SetFlags(sim, kDesc, 64, &job);
+    Require(sim.Start() == kAccepted && sim.Wait() == kDone, "bit 6 on a W-stationary FC");
+    Check(sim, job, "bit 6 on a W-stationary FC: ignored");
+  }
+  {
+    LnTables t;
+    StageLn(sim, LnLayout{}, t, 54);
+    SetFlags(sim, kDesc, 64);
+    Require(sim.Start() == kAccepted && sim.Wait() == kBadDescriptor, "bit 6 on a LayerNorm");
+  }
+
+  // LayerNorm, then an FC on its Y: the LayerNorm wrote its Y bytes into
+  // W slot 0 as well, so the FC finds every row already there.
+  struct Cut { int rows, n, gather; uint32_t y_stride; };
+  for (const Cut cut : {Cut{125, 512, 0, 515}, Cut{40, 125, 0, 125}, Cut{33, 64, 0, 70},
+                        Cut{125, 512, 100, 512}}) {
+    LnLayout ln;
+    ln.rows = cut.rows;
+    ln.n = cut.n;
+    ln.x_stride = ln.o_stride = cut.n;
+    ln.y_stride = cut.y_stride;
+    ln.gather = cut.gather;
+    const std::string what = "ln " + std::to_string(cut.rows) + "x" + std::to_string(cut.n) +
+                             (cut.gather ? " gather" : "");
+    RunLn(sim, ln, what + " (X for the next FC)", 55 + cut.n);
+    auto f = XsFc(proj, "fc", cut.rows, 64, cut.n);
+    for (int r = 0; r < cut.rows; ++r)
+      for (int c = 0; c < cut.n; ++c)
+        f.x[r * cut.n + c] = int8_t(sim.Get(ln.y + r * ln.y_stride + c));
+    Layout lf = XsLayout(f);
+    lf.x = ln.y;
+    lf.x_stride = ln.y_stride;
+    auto other = f.x;
+    for (auto& v : other) v = int8_t(v ^ 0x3c);
+    RunX(sim, f, other, lf, true, true, "x reuse: FC on " + what + " Y, rows from the ln");
+  }
+  {
+    // A failed LayerNorm leaves no tag (its rows are partly written).
+    LnLayout ln;
+    ln.rows = 40;
+    RunLn(sim, ln, "ln before a failed ln", 60);
+    LnTables t;
+    ln.undefined_row = 20;
+    StageLn(sim, ln, t, 61);
+    Require(sim.Start() == kAccepted && sim.Wait() == kLayerNormError, "ln error");
+    auto f = XsFc(proj, "fc", 40, 64, 512, 0x29);
+    Layout lf = XsLayout(f);
+    lf.x = ln.y;
+    lf.x_stride = ln.y_stride;
+    RunX(sim, f, f.x, lf, true, false, "x reuse: after a failed ln, loads");
+  }
+  std::cout << "B PASS X reuse: kept rows, tag mismatches, jobs in between, faults, "
+               "LayerNorm Y\n";
+}
+
 int main(int argc, char** argv) {
   if (argc != 2) throw std::runtime_error("usage: abi_test MODEL");
   const auto fixtures = MakeFixtures(argv[1]);
@@ -1311,6 +1503,8 @@ int main(int argc, char** argv) {
     RunLn(sim, LnLayout{}, "ln after softmax and FC", 51);
     RunSm(sim, l, "softmax after ln", 52);
   }
+
+  XReuseTests(sim, get("fc_projection"), fc);
 
   // ---- Errors and recovery.
   sim.coherence_delay = 5;

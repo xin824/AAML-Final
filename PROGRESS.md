@@ -506,3 +506,59 @@ test 0 逐 job（`-DNPU_JOB_PROF`，同一種工作的 cycles 加總）：
     - D-cache 一致性測試 PASS。故意讓 `CL_INV` 不清除時，一致性測試會失敗。
   - 上板 5/5 PASS。
 - 資源（和 `5738df6` 比）：LUT 70.8%（+594）、slice 96.1%、BRAM 75.2%、DSP 233。
+
+### X 常駐重用（2026-12-20）
+
+以 `628105f`（softmax 管線化與 GATHER 併入 LayerNorm，784 ms）為基準，用 Vivado 2024.1 build、同一塊板子。
+
+**原因。** X 常駐 FC 每個工作都先從 DDR 載入整個 X，125×512 時是 64 KB。但這個 X 常常就是上一個 NPU 工作剛寫出的 Y（LayerNorm 之後的第一個 FC），或上一個 FC 剛讀過的同一個 X。
+
+**做法**（`DESIGN.md` §5「X 重用」）：
+
+- 硬體：
+  - X 常駐 FC（K≤512）結束後，W slot 0 仍是它的 X。
+  - LayerNorm 輸出時，每個 Y byte 也寫進 W slot 0，位置和 FC 以 K=n 載入時相同。
+  - Dispatcher 在 `DONE` 時記下一個 tag：DDR 起點、row stride、列數、每列 bytes。任何工作受理時都先清掉 tag。
+  - 下一個 X 常駐 FC 若 flags bit 6 為 1，且 X 與 tag 相同，就不載入 X。
+- 韌體：
+  - Driver 只在「上一個成功的 NPU 工作屬於緊接在前的 operator，且這是本 operator 的第一個工作」時設 bit 6。
+  - Operator 邊界由 TFLM 的 profiler hook（`NpuOpBoundary`）回報；每次 `Invoke` 前寫入模型輸入後另設 barrier。
+- 每次推論有 17 個工作不載入 X：15 個是 LayerNorm 之後的第一個 FC，2 個是使用同一 X 的第二個 FC。
+
+**時序。**
+
+- 第一次 build：WNS −0.247 ns，10 個失敗端點。
+  - 最差的在 NPU：reader FIFO → Qparams 範圍檢查 → `rd_out_ready` → 新加的 LayerNorm 寫入 OR → W buffer BRAM 致能。W/X 的寫入不需要 Qparams 檢查，現在直接由 sink、tag 類型和 ready 組成；LayerNorm 的資料 mux 只接最低 byte。
+  - CPU 的 D-cache load hit（tag 比對 → way 選擇 → load 格式化 → 寫回）也超時。現在兩個 way 的字先各自做 byte/halfword 選擇與符號延伸，tag 比對最後才選（`MEM.v`、`dcache_pro.v`）。
+- 第二次 build：WNS −0.170 ns，6 個端點都在 D-cache 的 store hit，tag 比對之後還有 3 級邏輯才到 data BRAM 的寫入致能。
+  - 寫入致能拆成提早算好的部分和 tag 比對，比對結果是最後一個輸入（`data_block32B.v`）。
+  - 寫入資料不再依賴寫入致能：沒有致能的 byte 不會被使用。
+  - set index mux 的選擇改由 `idle_q` 驅動。它是一個暫存器，每個 cycle 都等於 `cs == IDLE`（`dcache_pro.v`）。
+- 第三次 build：WNS +0.152 ns。三項 CPU 修改都不改變任何 cycle。
+
+| 版本 | WNS | WHS | 5 筆推論總 cycles | UART 時間 | test 0 cycles | 125×512×512 ×14 | FFN1 ×7 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `628105f` | +0.102 ns | +0.011 ns | 62,787,984 | 784 ms | 12,477,983 | 2,388,935 | 4,340,806 |
+| **本版** | **+0.152 ns** | **+0.010 ns** | **61,453,836** | **768 ms（−2.1%）** | **12,216,663（−261,320）** | **2,230,150** | **4,229,462** |
+
+- NPU 工作共少 272,332 cycles：
+  - 125×512×512 少 158,785：10 個重用，每個約 15.9K。
+  - FFN1 少 111,344：7 個重用，每個約 15.9K。
+  - 其他工作的差異都在幾千 cycles 內。
+- test 0 的 CPU 端時間（總 cycles 減去 NPU 工作）從 141,051 增為 152,063（+11,012）。原因還沒查，可能是每個 operator 多一次 profiler hook 呼叫。
+- 驗證：
+  - host_sim 用原始模型跑 5 筆 public 和 30 筆隨機輸入，BIT-EXACT（70 個值 0 個不同）。每次推論 67 個 NPU 工作，46 個請求 bit 6，17 個實際重用。軟體模型會把重用的列與 DDR 內容比對，0 個不一致；故意破壞保存的列時，70 個值有 62 個不同。
+  - `rv_sim.py`（RV32 ISS）跑板上韌體 5/5 PASS：335 個 NPU 工作、85 次重用、0 次不一致。它的 LayerNorm 模型原本已過時，改為現行 descriptor。
+  - `make -C Platform/hw/tests/npu test` 137 項 PASS，新增 30 項 X 重用測試，涵蓋：
+    - 保留的列搭配其他 W，以及連續第三個工作
+    - bit 6 未設；X 位址、row stride、M、K 不同
+    - 中間有 W 常駐 FC 或 softmax
+    - Y 覆蓋 X、寫入錯誤、LayerNorm 失敗
+    - LayerNorm 125×512（含 gather）、40×125、33×64 之後的 FC
+  - 故意改壞 5 處 RTL（tag 不清除、不檢查 stride、Y/X 重疊判斷、LayerNorm 寫入欄或列錯位），abi 測試都會失敗。
+  - CPU 修正：
+    - `make -C Platform/hw/tests/cpu test` 300 個隨機程式 PASS。
+    - D-cache 一致性測試和修改前的結果完全相同，連 cycle 數也一樣（334,867）。
+    - 故意改壞 5 處，CPU 測試都會失敗：load 的 way 選擇對調、符號位元錯誤、store 寫錯 way、寫入不看 word offset、填 line 時寫入 CPU 資料。後三者一致性測試也會失敗。
+  - 上板 5/5 PASS。
+- 資源（和 `628105f` 比）：LUT 72.2%（+840）、slice 96.1%、BRAM 75.2%、DSP 233。

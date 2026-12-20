@@ -23,6 +23,9 @@
 // segments. With `gather`, X row r starts at x_addr + off[r] (a fused
 // embedding GATHER: off[r] = id * row bytes, written by the CPU into the
 // small-table block); an offset above gather_max ends the job with an error.
+// Every output byte also leaves on wb_* (row, column, byte): the dispatcher
+// writes it into the GEMM's W buffer, where an X-stationary FC that reads
+// this Y next finds its activations already loaded (DESIGN.md, X reuse).
 module npu_ln (
     input  wire clk, rst_n,
     input  wire start,              // one cycle; the job inputs hold until done
@@ -58,7 +61,13 @@ module npu_ln (
     input  wire        seg_ready,
     output reg  [31:0] seg_addr,
     output reg  [4:0]  seg_len,
-    output reg  [127:0] seg_data
+    output reg  [127:0] seg_data,
+
+    // Each Y byte, one cycle after it enters its segment: row, column, byte.
+    output reg         wb_valid,
+    output reg  [6:0]  wb_row,
+    output reg  [8:0]  wb_col,
+    output reg  [7:0]  wb_byte
 );
     // ---------------------------------------------------------------- loads
     // Each queue item is one DDR span (one DMA command). Items complete in
@@ -505,6 +514,7 @@ module npu_ln (
     reg [7:0] p1_t7, p1_x, p1_ix, p2_t9, p2_ix;
     reg signed [8:0] m_a, m_b;
     reg [3:0] fill;
+    reg [8:0] wb_c;            // column of the byte at stage P3
     reg [127:0] sbuf;
     reg [31:0] sbase;
     wire emit = v[P3] && (fill == 4'd15 || last[P3]);
@@ -550,6 +560,7 @@ module npu_ln (
         push <= 1'b0;
         done <= 1'b0;
         x_wr <= 1'b0;
+        wb_valid <= 1'b0;
         if (!rst_n || abort) begin
             jstate <= J_IDLE;
             ls <= L_IDLE;
@@ -633,6 +644,11 @@ module npu_ln (
                 m_b <= sx9(p1_t7) - sx9(mul_zp[15:8]);
                 m_p <= m_a * m_b;
                 if (v[P3]) begin
+                    wb_valid <= 1'b1;
+                    wb_row <= rows_out[6:0];
+                    wb_col <= wb_c;
+                    wb_byte <= y_i ^ 8'h80;
+                    wb_c <= last[P3] ? 9'd0 : wb_c + 9'd1;
                     sbuf <= sbuf_next;
                     fill <= fill + 4'd1;
                     if (emit) begin
@@ -656,6 +672,7 @@ module npu_ln (
                     error <= 1'b0;
                     gather_error <= 1'b0;
                     rows_l <= 0; rows_p <= 0; rows_out <= 0;
+                    wb_c <= 9'd0;
                     pb <= 1'b0;
                     xb1 <= 2'd0; xb2 <= 2'd3;
                     xp <= x_addr; op <= o_addr; yp1 <= y_addr;

@@ -34,6 +34,7 @@ int OpProfiler::FindOrAdd(const char* tag) {
 }
 
 uint32_t OpProfiler::BeginEvent(const char* tag) {
+  npu_op_begin();
   int d = depth_ < kMaxDepth ? depth_ : kMaxDepth - 1;
   stack_tag_[d] = FindOrAdd(tag ? tag : "?");
   depth_++;

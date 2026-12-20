@@ -29,6 +29,8 @@ module way_32Bx512 #(
 )(
     input clk,
     input cpu_wr,
+    input st_pre,
+    input st_hit,
     input mem_wr,
 	input wr_vld,
 	input wr_dty,
@@ -74,7 +76,7 @@ module way_32Bx512 #(
     );
     
     tag_block18b #(.TAG_W(TAG_W), .IDX_W(IDX_W)) t_arr (.clk(clk), .write(mem_wr), .index(index), .tag_i(tag_i), .tag_o(tag_o));
-    data_block32B #(.IDX_W(IDX_W)) d_arr (.clk(clk), .cpu_wr(cpu_wr), .mem_wr(mem_wr), .mask(mask), .index(index), .word_offset(word_offset), .cpu_data_i(cpu_data_i), .mem_data_i(mem_data_i), .cpu_data_o(cpu_data_o), .mem_data_o(mem_data_o));
+    data_block32B #(.IDX_W(IDX_W)) d_arr (.clk(clk), .cpu_wr(cpu_wr), .st_pre(st_pre), .st_hit(st_hit), .mem_wr(mem_wr), .mask(mask), .index(index), .word_offset(word_offset), .cpu_data_i(cpu_data_i), .mem_data_i(mem_data_i), .cpu_data_o(cpu_data_o), .mem_data_o(mem_data_o));
     
     // input logic //
     

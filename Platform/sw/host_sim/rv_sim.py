@@ -175,10 +175,11 @@ def read_rows(base, rows, row_stride, length):
     return np.lib.stride_tricks.as_strided(buf, (rows, length), (row_stride, 1)).astype(np.int64)
 
 
-def npu_gemm(desc_addr):
+def npu_gemm(desc_addr, xrows=None):
+    """FC/BMM job; xrows: X as M rows of K bytes instead of DDR (X reuse)."""
     v = struct.unpack('<24I', bytes(mu.mem_read(desc_addr, 96)))
     s = lambda x: x - (1 << 32) if x & 0x80000000 else x
-    if v[0] != 1 or v[1] & ~3 or any(v[21:24]):
+    if v[0] != 1 or v[1] & ~0x43 or any(v[21:24]):
         return 1
     flags = v[1]
     X, W, Y, Q = v[2:6]
@@ -189,7 +190,7 @@ def npu_gemm(desc_addr):
     q = np.frombuffer(bytes(mu.mem_read(Q, 12 * nq)), dtype='<i4').reshape(nq, 3).astype(np.int64)
     bias, mult, shift = q[:, 0], q[:, 1], q[:, 2]
     for b in range(B):
-        x = read_rows(X + b * xbs, M, xrs, K) + xo
+        x = (read_rows(X + b * xbs, M, xrs, K) if xrows is None else xrows) + xo
         if flags & 1:
             w = read_rows(W + b * wbs, K, wrs, N).T + wo  # [K][N] -> [N][K]
         else:
@@ -204,41 +205,106 @@ def npu_gemm(desc_addr):
     return 0
 
 
-def npu_layernorm(desc_addr):
-    """LAYERNORM job (flags bit 2): table lookups only, see DESIGN.md."""
+# X reuse (flags bit 6, DESIGN.md): the hardware's tag and the rows its W slot
+# 0 holds after the last job, as npu_dispatch.v keeps them.
+xtag = None
+x_reused = x_stale = 0
+
+
+def npu_job(desc_addr):
+    global xtag, x_reused, x_stale
     v = struct.unpack('<24I', bytes(mu.mem_read(desc_addr, 96)))
-    X, O, Y, S, M, N, NB = v[2:9]
-    xrs, ors, yrs = v[10:13]
-    if v[0] != 1 or v[1] & ~12 or v[9] or any(v[20:24]) or not (
-            1 <= M <= 125 and 1 <= N <= 512 and 1 <= NB <= 256):
+    tag, xtag = xtag, None  # the tag lives from one DONE to the next START
+    flags, X, Y = v[1], v[2], v[4]
+    M, N, K = v[6], v[7], v[8]
+    xrs, yrs = v[10], v[12]
+    if flags & 16:
+        return npu_softmax(desc_addr)
+    if flags & 4:
+        err = npu_layernorm(desc_addr)
+        if not err:  # its Y rows also went to W slot 0
+            xtag = (Y, yrs, M, N, read_rows(Y, M, yrs, N))
+        return err
+    xs = flags & 2 and not flags & 1 and v[9] == 1 and 32 <= M <= 125 and 1 <= K <= 512
+    reuse = xs and flags & 64 and tag is not None and tag[:4] == (X, xrs, M, K)
+    if reuse:
+        x_reused += 1
+        if not np.array_equal(tag[4], read_rows(X, M, xrs, K)):
+            x_stale += 1
+            print('\n[rv_sim] X reuse at X=0x%08x, but the CPU changed X since' % X)
+    err = npu_gemm(desc_addr, tag[4] if reuse else None)
+    apart = Y + (M - 1) * yrs + N - 1 < X or Y > X + (M - 1) * xrs + K - 1
+    if not err and xs and apart:
+        xtag = tag if reuse else (X, xrs, M, K, read_rows(X, M, xrs, K))
+    return err
+
+
+def npu_layernorm(desc_addr):
+    """LAYERNORM job (flags bit 2): npu_sw_layernorm in npu_sw_model.cc."""
+    v = struct.unpack('<24I', bytes(mu.mem_read(desc_addr, 96)))
+    s = lambda x: x - (1 << 32) if x & 0x80000000 else x
+    flags, X, O, Y, S = v[1], v[2], v[3], v[4], v[5]
+    M, N = v[6], v[7]
+    xrs, ors, yrs = s(v[10]), s(v[11]), s(v[12])
+    fused, gather, gmax = flags & 8, flags & 32, v[14]
+    if (v[0] != 1 or flags & ~(4 | 8 | 32) or (gather and (not fused or gmax >> 28)) or
+            (not gather and gmax) or not (1 <= M <= 125 and 1 <= N <= 512) or v[8] or
+            v[9] or xrs < N or yrs < N or (ors and ors < N) or v[13] >> 16 or v[15] or
+            v[16] or any(v[20:24])):
         return 1
-
-    def table(addr, rows, cols=256):
-        buf = np.frombuffer(bytes(mu.mem_read(addr, rows * cols)), dtype=np.int8)
-        return buf.reshape(rows, cols).astype(np.int64)
-
-    small = bytes(mu.mem_read(S, 2560 + N))
-    thr1, thr2 = (np.frombuffer(small, '<i4', 256, at) for at in (0, 1024))
+    if any(not t or t & 3 for t in (v[17], v[18], v[19], S)):
+        return 1
+    small = bytes(mu.mem_read(S, 14336 if gather else 13312))
+    i32 = lambda at, n=256: np.frombuffer(small, '<i4', n, at).astype(np.int64)
     rsqtab = np.frombuffer(small, np.int8, 256, 2048).astype(np.int64)
     rsqok = np.frombuffer(small, np.uint8, 256, 2304)
     idx = np.frombuffer(small, np.uint8, N, 2560).astype(np.int64)
-    last_le = lambda thr, sums: np.maximum(np.searchsorted(thr, sums, 'right') - 1, 0)
+    zx = (v[13] & 0xff) - ((v[13] & 0x80) << 1)
+    z7 = ((v[13] >> 8) & 0xff) - ((v[13] & 0x8000) >> 7)
 
-    x = read_rows(X, M, xrs, N)
-    if v[1] & 8:  # residual ADD; stride 0 = one `other` row for all rows
-        other = read_rows(O, M if ors else 1, ors, N)
-        x = table(v[13], 256)[x + 128, other + 128]
-    mean = last_le(thr1, x.sum(1))[:, None]
-    var = last_le(thr2, table(v[17], 256)[mean, x + 128].sum(1))
-    if not rsqok[var].all():
-        return 5
-    t127 = table(v[18], 256, N)[rsqtab[var] + 128]
-    t129 = table(v[19], 256)[mean, t127 + 128]
-    t130 = table(v[14], NB)[idx, t129 + 128]
-    t128 = table(v[15], 256)[t127 + 128, x + 128]
-    y = table(v[16], 256)[t128 + 128, t130 + 128].astype(np.int8)
-    for m in range(M):
-        mu.mem_write(Y + m * yrs, y[m].tobytes())
+    def sext(a, w):
+        a = np.asarray(a, np.int64) & ((1 << w) - 1)
+        return a - (((a >> (w - 1)) & 1) << w)
+
+    def quant(thr, val, w):  # npu_ln_quant
+        x, t, i = sext(val, w), sext(thr, w), np.zeros(np.shape(val), np.int64)
+        for step in (128, 64, 32, 16, 8, 4, 2, 1):
+            i += step * (t[i + step] <= x)
+        return i - 128
+
+    def q30(at, a, b):  # QT(t1[a] + t2[b]), tables t1, t2, thr at `at`
+        return quant(i32(at + 2048), i32(at)[a] + i32(at + 1024)[b], 30)
+
+    def thr_index(thr, total):  # largest i with sat18(thr[i]) <= total
+        t, i = np.clip(thr, -131072, 131071), 0
+        for step in (128, 64, 32, 16, 8, 4, 2, 1):
+            if t[i + step] <= total:
+                i += step
+        return i
+
+    def table(addr, rows, cols):
+        buf = np.frombuffer(bytes(mu.mem_read(addr, rows * cols)), dtype=np.int8)
+        return buf.reshape(rows, cols).astype(np.int64)
+
+    sqall, t127, t129 = table(v[17], 256, 256), table(v[18], 256, N), table(v[19], 256, 256)
+    thr1, thr2, mt = i32(0), i32(1024), i32(6144)
+    goff = np.frombuffer(small, '<u4', M, 13312) if gather else None
+    for r in range(M):
+        if gather and goff[r] > gmax:
+            return 6
+        xr = read_rows(X + int(goff[r]), 1, 0, N)[0] if gather else read_rows(X + r * xrs, 1, 0, N)[0]
+        if fused:
+            xr = q30(10240, xr + 128, read_rows(O + r * ors, 1, 0, N)[0] + 128)
+        mean = thr_index(thr1, int(xr.sum()))
+        var = thr_index(thr2, int(sqall[mean, xr + 128].sum()))
+        if not rsqok[var]:
+            return 5
+        t7 = t127[rsqtab[var] + 128]
+        t9 = t129[mean, t7 + 128]
+        t130 = q30(3072, idx, t9 + 128)
+        t128 = quant(mt, (xr - zx) * (t7 - z7), 18)
+        y = q30(7168, t128 + 128, t130 + 128).astype(np.int8)
+        mu.mem_write(Y + r * yrs, y.tobytes())
     return 0
 
 
@@ -294,9 +360,7 @@ def on_intr(uc, intno, _):
                 if os.environ.get('NPU_LOG') and npu_jobs < int(os.environ['NPU_LOG']):
                     w = struct.unpack('<24I', bytes(uc.mem_read(reg(rs1), 96)))
                     print('[npu] pc=0x%08x desc=0x%08x %s' % (pc, reg(rs1), ' '.join('%x' % x for x in w[:13])))
-                flags = struct.unpack('<I', bytes(uc.mem_read(reg(rs1) + 4, 4)))[0]
-                run = npu_softmax if flags & 16 else npu_layernorm if flags & 4 else npu_gemm
-                npu_err = run(reg(rs1))
+                npu_err = npu_job(reg(rs1))
                 npu_state = 3 if npu_err else 2
                 npu_jobs += 1
                 val = 0
@@ -328,3 +392,4 @@ if args.blocks:
             bf.write('%08x %d %d\n' % (a, sz >> 2, c))
 print('[rv_sim] %.0f M instructions total, %d NPU jobs, %.0f s host time'
       % (icount / 1e6, npu_jobs, time.time() - t0))
+print('[rv_sim] X reuse: %d jobs took X from the W buffer, %d stale' % (x_reused, x_stale))

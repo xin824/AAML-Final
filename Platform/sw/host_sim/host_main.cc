@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "npu_driver.h"
+#include "npu_sw_model.h"
 #include "op_profiler.h"
 #include "public_testbench.h"
 #include "tensorflow/lite/micro/micro_interpreter.h"
@@ -117,8 +118,10 @@ int main(int argc, char** argv) {
   ProjectOpResolver resolver;
   tflm_register_project_ops(&resolver);
   OpProfiler prof;
+  NpuOpBoundary op_boundary;  // operator starts for the NPU driver (X reuse)
   tflite::MicroInterpreter interp(model, resolver, g_arena, sizeof(g_arena), nullptr,
-                                  profile ? &prof : nullptr);
+                                  profile ? static_cast<tflite::MicroProfilerInterface*>(&prof)
+                                          : &op_boundary);
   if (interp.AllocateTensors() != kTfLiteOk) { fprintf(stderr, "AllocateTensors failed\n"); return 1; }
   if (!quiet) printf("model=%s (%zu bytes), arena used=%zu bytes\n", model_path, file.size(),
                      interp.arena_used_bytes());
@@ -156,6 +159,7 @@ int main(int argc, char** argv) {
   for (const Sample& s : samples) {
     memcpy(in_ids->data.i32, s.ids, sizeof(s.ids));
     memcpy(in_mask->data.i32, s.mask, sizeof(s.mask));
+    npu_reuse_barrier();  // the CPU just wrote the inputs
     if (interp.Invoke() != kTfLiteOk) { printf("%s: Invoke failed\n", s.name); return 1; }
     const float* o = out->data.f;
     outputs.push_back(o[0]);
@@ -175,6 +179,12 @@ int main(int argc, char** argv) {
     const NpuStats* st = npu_stats();
     printf("npu: %lu jobs/inference, %.1f MMAC/inference (software NPU model)\n",
            (unsigned long)(st->jobs / samples.size()), st->macs / 1e6 / samples.size());
+    uint32_t reused, stale;
+    npu_sw_model_x_reuse(&reused, &stale);
+    printf("npu: X reuse requested by %lu jobs/inference, taken by %lu, stale %lu\n",
+           (unsigned long)(st->x_reuse / samples.size()),
+           (unsigned long)(reused / samples.size()), (unsigned long)stale);
+    if (stale) fail = 1;
   }
 
   int rc = fail ? 1 : 0;

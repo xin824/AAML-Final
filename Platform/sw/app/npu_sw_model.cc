@@ -1,5 +1,8 @@
 #include "npu_sw_model.h"
 
+#include <stdio.h>
+#include <string.h>
+
 #include "npu_driver.h"
 
 namespace {
@@ -39,9 +42,14 @@ int32_t npu_requant(int32_t acc, int32_t mult, int32_t shift) {
   return rdbpot(srdhm(x, mult), right);
 }
 
-uint32_t npu_sw_gemm(const uint32_t* v) {
+}  // extern "C"
+
+namespace {
+// xrows: X as M packed rows of K bytes instead of DDR (X reuse), or null.
+uint32_t gemm(const uint32_t* v, const int8_t* xrows) {
   if (v[NPU_D_VERSION] != NPU_DESC_VERSION) return NPU_ERR_BAD_DESC;
-  if (v[NPU_D_FLAGS] & ~(NPU_FLAG_W_KN | NPU_FLAG_Q_PER_COL)) return NPU_ERR_BAD_DESC;
+  if (v[NPU_D_FLAGS] & ~(NPU_FLAG_W_KN | NPU_FLAG_Q_PER_COL | NPU_FLAG_X_REUSE))
+    return NPU_ERR_BAD_DESC;
   for (int i = 21; i < NPU_DESC_WORDS; ++i)
     if (v[i]) return NPU_ERR_BAD_DESC;
 
@@ -73,7 +81,7 @@ uint32_t npu_sw_gemm(const uint32_t* v) {
 
   for (int32_t b = 0; b < B; ++b) {
     for (int32_t m = 0; m < M; ++m) {
-      const int8_t* xr = at(X, b * xbs + m * xrs);
+      const int8_t* xr = xrows ? xrows + m * K : at(X, b * xbs + m * xrs);
       int8_t* yr = const_cast<int8_t*>(at(Y, b * ybs + m * yrs));
       for (int32_t n = 0; n < N; ++n) {
         const int8_t* wn = at(W, b * wbs + n * w_n_step);
@@ -89,6 +97,69 @@ uint32_t npu_sw_gemm(const uint32_t* v) {
     }
   }
   return 0;
+}
+
+// X reuse (DESIGN.md): the hardware's tag and the rows its W slot 0 holds
+// after the last job, as npu_dispatch.v keeps them.
+struct XTag {
+  bool valid;
+  uint32_t addr, stride, m, k;
+};
+XTag g_xt;
+int8_t g_xt_rows[125 * 512];
+uint32_t g_x_reused, g_x_stale;
+
+void xt_capture(uint32_t addr, uint32_t stride, uint32_t m, uint32_t k) {
+  g_xt = XTag{true, addr, stride, m, k};
+  for (uint32_t r = 0; r < m; ++r) memcpy(g_xt_rows + r * k, at(addr, (int64_t)r * stride), k);
+}
+
+// Last byte of rows rows of bytes bytes, stride apart, from base.
+uint64_t last_byte(uint32_t base, uint32_t rows, uint32_t stride, uint32_t bytes) {
+  return (uint64_t)base + (uint64_t)(rows - 1) * stride + bytes - 1;
+}
+
+// One FC/BMM job with the hardware's X reuse rules.
+uint32_t gemm_job(const uint32_t* v, const XTag& tag) {
+  const uint32_t f = v[NPU_D_FLAGS];
+  const uint32_t X = v[NPU_D_X_ADDR], Y = v[NPU_D_Y_ADDR];
+  const uint32_t M = v[NPU_D_M], N = v[NPU_D_N], K = v[NPU_D_K];
+  const uint32_t xrs = v[NPU_D_X_ROW_STRIDE], yrs = v[NPU_D_Y_ROW_STRIDE];
+  // X-stationary with K <= 512: the activations sit in W slot 0 alone.
+  const bool xs = (f & NPU_FLAG_Q_PER_COL) && !(f & NPU_FLAG_W_KN) && v[NPU_D_BATCH] == 1 &&
+                  M >= 32 && M <= 125 && K >= 1 && K <= 512;
+  const bool reuse = xs && (f & NPU_FLAG_X_REUSE) && tag.valid && tag.addr == X &&
+                     tag.stride == xrs && tag.m == M && tag.k == K;
+  if (reuse) {
+    ++g_x_reused;
+    for (uint32_t r = 0; r < M; ++r)
+      if (memcmp(g_xt_rows + r * K, at(X, (int64_t)r * xrs), K) != 0) {
+        ++g_x_stale;
+        printf("npu_sw_model: X reuse at X=0x%08lx, but the CPU changed X since\n",
+               (unsigned long)X);
+        break;
+      }
+  }
+  const uint32_t err = gemm(v, reuse ? g_xt_rows : nullptr);
+  const bool apart = last_byte(Y, M, yrs, N) < X || Y > last_byte(X, M, xrs, K);
+  if (!err && xs && apart) {
+    if (reuse) {
+      g_xt = tag;  // W slot 0 unchanged
+    } else {
+      xt_capture(X, xrs, M, K);
+    }
+  }
+  return err;
+}
+}  // namespace
+
+extern "C" {
+
+uint32_t npu_sw_gemm(const uint32_t* v) { return gemm(v, nullptr); }
+
+void npu_sw_model_x_reuse(uint32_t* reused, uint32_t* stale) {
+  *reused = g_x_reused;
+  *stale = g_x_stale;
 }
 
 namespace {
@@ -231,9 +302,18 @@ uint32_t npu_sw_model_op(uint32_t funct7, uintptr_t rs1, uintptr_t rs2) {
 #endif
     // The model finishes the job inside START; STATUS then reports DONE.
     const uint32_t* v = reinterpret_cast<const uint32_t*>(rs1);
-    g_error = (v[NPU_D_FLAGS] & NPU_FLAG_SOFTMAX)     ? npu_sw_softmax(v)
-              : (v[NPU_D_FLAGS] & NPU_FLAG_LAYERNORM) ? npu_sw_layernorm(v)
-                                                      : npu_sw_gemm(v);
+    // The X reuse tag lives from one DONE to the next START.
+    const XTag tag = g_xt;
+    g_xt.valid = false;
+    if (v[NPU_D_FLAGS] & NPU_FLAG_SOFTMAX) {
+      g_error = npu_sw_softmax(v);
+    } else if (v[NPU_D_FLAGS] & NPU_FLAG_LAYERNORM) {
+      g_error = npu_sw_layernorm(v);
+      if (!g_error)  // the LayerNorm's Y rows also went to W slot 0
+        xt_capture(v[NPU_D_Y_ADDR], v[NPU_D_Y_ROW_STRIDE], v[NPU_D_M], v[NPU_D_N]);
+    } else {
+      g_error = gemm_job(v, tag);
+    }
     g_state = g_error ? NPU_STATE_ERROR : NPU_STATE_DONE;
     return NPU_START_ACCEPTED;
   }

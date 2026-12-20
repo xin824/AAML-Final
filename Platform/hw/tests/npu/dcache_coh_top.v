@@ -56,6 +56,7 @@ module dcache_coh_top (
         .cpu_req_wr(dc_wr), .cpu_req_rd(dc_rd), .cpu_data_o(cpu_rdata),
         .dcache_rdy_o(dc_rdy), .dcache_data_vld_o(cpu_vld), .d_exception(),
         .hit_o(cpu_hit),
+        .cpu_data_w0_o(), .cpu_data_w1_o(), .way1_o(),
         .invalidate_i(dc_invalidate), .flush_i(dc_flush), .writeback_i(dc_writeback),
         .clean_all_i(dc_clean_all), .clean_done_o(dc_clean_done),
         .range_flush_i(dc_range_flush), .range_lo_i(dc_range_lo), .range_hi_i(dc_range_hi),
