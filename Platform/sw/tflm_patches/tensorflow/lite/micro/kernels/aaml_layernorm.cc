@@ -352,8 +352,47 @@ void* LnInit(TfLiteContext* context, const char*, size_t) {
 }
 
 #if AAML_LN_USE_NPU
-// The op's tables become an NPU LAYERNORM descriptor (npu_driver.h); only the
-// small per-column / per-threshold tables are collected into one block.
+// QT for the NPU: thr[i] (i = 1..255) = the smallest v in [lo, hi] with
+// g(v) >= i - 128, or hi + 1 if none, for a nondecreasing g. Every
+// requantization below is nondecreasing in its integer input (SRDHM with a
+// positive multiplier, RoundingDivideByPOT, + zero point and the int8 clamp
+// all are, and no shift overflows: the callers check the ranges), so for
+// every v in [lo, hi] the largest i with thr[i] <= v gives g(v) = i - 128.
+template <typename G>
+void MakeQuantThresholds(int32_t lo, int32_t hi, G g, int32_t* thr) {
+  thr[0] = lo;
+  for (int i = 1; i < 256; ++i) {
+    const int k = i - 128;
+    if (g(hi) < k) { thr[i] = hi + 1; continue; }
+    int32_t a = lo, b = hi;  // g(b) >= k
+    while (a < b) {
+      const int32_t m = a + (b - a) / 2;
+      if (g(m) >= k) b = m; else a = m + 1;
+    }
+    thr[i] = a;
+  }
+}
+
+// The engine adds two table entries in 30 bits: keep every entry within
+// +-2^28, so no sum (nor hi + 1) leaves the 30-bit range.
+bool Fits28(const int32_t* t, int count) {
+  for (int i = 0; i < count; ++i)
+    if (t[i] < -(1 << 28) || t[i] >= (1 << 28)) return false;
+  return true;
+}
+
+// thr for QT(t1[a] + t2[b]) with g = BinOut-style requant of the sum.
+template <typename G>
+void SumThresholds(const int32_t* t1, int n1, const int32_t* t2, G g, int32_t* thr) {
+  const int32_t lo = *std::min_element(t1, t1 + n1) + *std::min_element(t2, t2 + 256);
+  const int32_t hi = *std::max_element(t1, t1 + n1) + *std::max_element(t2, t2 + 256);
+  MakeQuantThresholds(lo, hi, g, thr);
+}
+
+// The op becomes an NPU LAYERNORM descriptor (npu_driver.h): the four 2D
+// tables (fused ADD, SUB(beta, .), MUL(x, t127), final ADD) are each given by
+// two per-operand int32 tables and 255 thresholds; the per-row tables (sqall,
+// t127all, t129all) stay in DDR.
 TfLiteStatus PrepareNpuLn(TfLiteContext* context, TfLiteNode* node, LnData* d) {
   d->npu_desc = nullptr;
   if (!npu_enabled()) return kTfLiteOk;
@@ -364,33 +403,93 @@ TfLiteStatus PrepareNpuLn(TfLiteContext* context, TfLiteNode* node, LnData* d) {
   const int rows = static_cast<int>(NumElements(x) / n);
   mc->DeallocateTempTfLiteTensor(x);
   if (rows < AAML_LN_NPU_MIN_ROWS || n > 512) return kTfLiteOk;
+  // MUL(x, t127) of v = (x - zx) * (t7 - z7) in [mlo, mhi]: v << left must
+  // not overflow in the reference.
+  const MulP& mp = d->m128;
+  const int32_t a0 = -128 - mp.z1, a1 = 127 - mp.z1, b0 = -128 - mp.z2, b1 = 127 - mp.z2;
+  const int32_t mlo = std::min(std::min(a0 * b0, a0 * b1), std::min(a1 * b0, a1 * b1));
+  const int32_t mhi = std::max(std::max(a0 * b0, a0 * b1), std::max(a1 * b0, a1 * b1));
+  const int left = mp.s > 0 ? mp.s : 0;
+  if (left > 30 || (static_cast<int64_t>(std::max(-mlo, mhi)) << left) > std::numeric_limits<int32_t>::max())
+    return kTfLiteOk;
 
   auto* small = static_cast<uint8_t*>(
-      context->AllocatePersistentBuffer(context, NPU_LN_SMALL_BYTES(n)));
+      context->AllocatePersistentBuffer(context, NPU_LN_SMALL_BYTES));
   auto* desc = static_cast<NpuDesc*>(
       context->AllocatePersistentBuffer(context, sizeof(NpuDesc)));
   TF_LITE_ENSURE(context, small != nullptr && desc != nullptr);
-  memcpy(small, d->thr1, 1024);
-  memcpy(small + 1024, d->thr2, 1024);
-  memcpy(small + 2048, d->rsqtab, 256);
-  memcpy(small + 2304, d->rsqok, 256);
+  memset(small, 0, NPU_LN_SMALL_BYTES);
+  const auto i32 = [&](int off) { return reinterpret_cast<int32_t*>(small + off); };
+  memcpy(small + NPU_LN_SM_THR1, d->thr1, 1024);
+  memcpy(small + NPU_LN_SM_THR2, d->thr2, 1024);
+  memcpy(small + NPU_LN_SM_RSQ, d->rsqtab, 256);
+  memcpy(small + NPU_LN_SM_OK, d->rsqok, 256);
+
+  // SUB(beta[c], t129): s1[row of beta[c]] + s2[t129 + 128].
   int sub_rows = 0;
-  for (int c = 0; c < n; ++c) {
-    const int row = (d->sub_row[c] - 128) / 256;
-    small[2560 + c] = static_cast<uint8_t>(row);
-    sub_rows = std::max(sub_rows, row + 1);
+  {
+    TfLiteTensor* b = mc->AllocateTempInputTensor(node, kBeta);
+    TF_LITE_ENSURE(context, b != nullptr && b->data.int8);
+    int32_t* s1 = i32(NPU_LN_SM_S1);
+    for (int c = 0; c < n; ++c) {
+      const int row = (d->sub_row[c] - 128) / 256;
+      small[NPU_LN_SM_IDX + c] = static_cast<uint8_t>(row);
+      s1[row] = BinScale1(b->data.int8[c], d->sub);
+      sub_rows = std::max(sub_rows, row + 1);
+    }
+    mc->DeallocateTempTfLiteTensor(b);
   }
+  int32_t* s2 = i32(NPU_LN_SM_S2);
+  for (int v = -128; v < 128; ++v) s2[v + 128] = -BinScale2(static_cast<int8_t>(v), d->sub);
+  // Final ADD(t128, t130).
+  memcpy(i32(NPU_LN_SM_A1), d->add_sc1, 1024);
+  memcpy(i32(NPU_LN_SM_A2), d->add_sc2, 1024);
+  if (!Fits28(i32(NPU_LN_SM_S1), sub_rows) || !Fits28(s2, 256) ||
+      !Fits28(i32(NPU_LN_SM_A1), 256) || !Fits28(i32(NPU_LN_SM_A2), 256))
+    return kTfLiteOk;
+  SumThresholds(i32(NPU_LN_SM_S1), sub_rows, s2,
+                [&](int32_t v) { return BinOut(v, d->sub); }, i32(NPU_LN_SM_ST));
+  SumThresholds(i32(NPU_LN_SM_A1), 256, i32(NPU_LN_SM_A2),
+                [&](int32_t v) { return BinOut(v, d->add); }, i32(NPU_LN_SM_AT));
+  MakeQuantThresholds(mlo, mhi, [&](int32_t v) {
+    return static_cast<int32_t>(Clamp8(mp.zo + MultiplyByQuantizedMultiplier(v, mp.m, mp.s)));
+  }, i32(NPU_LN_SM_MT));
+  // Fused residual ADD(X, other), operands as in d->addx.
+  if (d->fused_add) {
+    memcpy(i32(NPU_LN_SM_X1), d->ax_scf, 1024);
+    memcpy(i32(NPU_LN_SM_X2), d->ax_sco, 1024);
+    if (!Fits28(d->ax_scf, 256) || !Fits28(d->ax_sco, 256)) return kTfLiteOk;
+    SumThresholds(d->ax_scf, 256, d->ax_sco, [&](int32_t v) {
+      return static_cast<int32_t>(Clamp8(
+          MultiplyByQuantizedMultiplierSmallerThanOneExp(v, d->rq_x.m, d->rq_x.s) + d->zo_x));
+    }, i32(NPU_LN_SM_XT));
+  }
+#if !defined(__riscv)
+  // Every entry of the kernel's 2D tables equals the NPU's form.
+  const auto q30 = [&](int off, int a, int b) {
+    return npu_ln_quant(i32(off) + 512, i32(off)[a] + i32(off)[256 + b], 30);
+  };
+  for (int a = 0; a < 256; ++a)
+    for (int b = 0; b < 256; ++b) {
+      TF_LITE_ENSURE(context, q30(NPU_LN_SM_A1, a, b) == d->addtab[a * 256 + b]);
+      TF_LITE_ENSURE(context, npu_ln_quant(i32(NPU_LN_SM_MT),
+                                           (b - 128 - mp.z1) * (a - 128 - mp.z2), 18) ==
+                                  d->mul128[a * 256 + b]);
+      if (a < sub_rows)
+        TF_LITE_ENSURE(context, q30(NPU_LN_SM_S1, a, b) == d->subtab[a * 256 + b]);
+      if (d->fused_add)
+        TF_LITE_ENSURE(context, q30(NPU_LN_SM_X1, a, b) == d->addx[a * 256 + b]);
+    }
+#endif
+
   NpuLnParams p = {};
   p.rows = rows;
   p.n = n;
-  p.sub_rows = sub_rows;
   p.x_stride = p.y_stride = n;
   p.other_stride = d->other_row ? 0 : n;
   p.fused_add = d->fused_add ? 1 : 0;
-  p.addx = d->fused_add ? d->addx : nullptr;
-  p.subtab = d->subtab;
-  p.mul128 = d->mul128;
-  p.addtab = d->addtab;
+  p.zx = mp.z1;
+  p.z7 = mp.z2;
   p.sqall = d->sqall;
   p.t127all = d->t127all;
   p.t129all = d->t129all;

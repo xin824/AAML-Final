@@ -502,25 +502,38 @@ void Run(Sim& sim, const Fixture& f, const Layout& l, const std::string& name) {
 }
 
 // ---- LAYERNORM descriptor (flags bit 2; npu_ln.v). The engine only looks up
-// tables, so random tables and rows check every index path bit by bit.
+// tables, adds, multiplies and compares with thresholds, so random tables,
+// thresholds and rows check every index path bit by bit.
 struct LnLayout {
   uint32_t desc = kDesc;
   uint32_t x = kDdr + 0x1000, o = kDdr + 0x12000, y = kDdr + 0xd0000;
-  uint32_t small = kDdr + 0xc0700, addx = kDdr + 0x40004, subtab = kDdr + 0x50108,
-           mul = kDdr + 0x6020c, addtab = kDdr + 0x70310, sqall = kDdr + 0x80414,
+  uint32_t small = kDdr + 0xc0700, sqall = kDdr + 0x80414,
            t129 = kDdr + 0x90518, t127 = kDdr + 0xa061c;
-  int rows = 9, n = 512, nb = 256;
+  int rows = 9, n = 512, nb = 256;   // idx[c] < nb
   uint32_t x_stride = 512, o_stride = 512, y_stride = 512;  // o_stride 0: one row
   bool fused = true;
   int undefined_row = -1;  // this row's variance has rsqok = 0
 };
 
 struct LnTables {
-  std::vector<uint8_t> addx, subtab, mul, addtab, sqall, t127, t129, rsqtab, rsqok, idx;
+  std::vector<uint8_t> sqall, t127, t129, rsqtab, rsqok, idx;
   std::vector<int32_t> thr1, thr2;
+  // Quantization steps QX, QS, QA: t1[256], t2[256], thr[256]; QM: thr[256].
+  std::vector<int32_t> x1, x2, xt, s1, s2, st, mt, a1, a2, at;
+  int zx = 0, z7 = 0;
 };
 
 int8_t S8(uint8_t v) { return int8_t(v); }
+
+// The engine's quantization step in w-bit arithmetic: index i (int8 value
+// i - 128) of the largest thr[i] <= v, i >= 1 (thr[0] unused).
+int Quant(const std::vector<int32_t>& thr, int32_t v, int w) {
+  const auto sx = [w](int32_t a) { return int32_t(uint32_t(a) << (32 - w)) >> (32 - w); };
+  int i = 0;
+  for (int step = 128; step > 0; step >>= 1)
+    if (sx(thr[i + step]) <= sx(v)) i += step;
+  return i;
+}
 
 // kernel aaml_layernorm.cc MeanFast: largest i with thr[i] <= sum.
 int ThresholdIndex(const std::vector<int32_t>& thr, int32_t sum) {
@@ -548,22 +561,60 @@ Job StageLn(Sim& sim, const LnLayout& l, LnTables& t, uint32_t seed) {
     for (size_t i = 0; i < size; ++i) put(at + i, v[i], who);
   };
 
-  // Structured tables keep row sums spread over the thresholds.
-  t.addx.resize(65536);
-  for (int a = 0; a < 256; ++a)
-    for (int b = 0; b < 256; ++b)
-      t.addx[a * 256 + b] = uint8_t(std::clamp((a - 128) + (b - 128) / 2 + int(rng() % 5) - 2, -128, 127));
+  // Structured tables keep row sums spread over the thresholds: x is about
+  // a + b / 2, so the residual ADD keeps rows spread.
+  const auto noise = [&](int range) { return int32_t(rng() % uint32_t(2 * range + 1)) - range; };
+  const auto ramp = [&](int32_t step, int32_t base) {
+    std::vector<int32_t> v(256);
+    for (int i = 0; i < 256; ++i) v[i] = base + (i - 128) * step + noise(step / 4);
+    return v;
+  };
+  // Thresholds rise about linearly over [lo, hi] (with jitter), a few lie
+  // outside it; entry 0 is never read.
+  const auto quant_thr = [&](int64_t lo, int64_t hi) {
+    std::vector<int32_t> thr(256);
+    for (int i = 1; i < 256; ++i)
+      thr[i] = int32_t(lo + (hi - lo) * i / 256 + noise(int((hi - lo) / 1024) + 1));
+    thr[1] = int32_t(lo - 5);
+    thr[255] = int32_t(hi + 7);
+    std::sort(thr.begin() + 1, thr.end());
+    thr[0] = int32_t(rng());
+    return thr;
+  };
+  const auto sum_thr = [&](const std::vector<int32_t>& a, int na, const std::vector<int32_t>& b) {
+    const int64_t lo = int64_t(*std::min_element(a.begin(), a.begin() + na)) +
+                       *std::min_element(b.begin(), b.end());
+    const int64_t hi = int64_t(*std::max_element(a.begin(), a.begin() + na)) +
+                       *std::max_element(b.begin(), b.end());
+    return quant_thr(lo, hi);
+  };
+  t.x1 = ramp(1 << 19, -(1 << 25));
+  t.x2 = ramp(1 << 18, 3 << 24);
+  t.xt = sum_thr(t.x1, 256, t.x2);
+  t.s1.resize(256);
+  for (auto& v : t.s1) v = noise((1 << 27) - 1);
+  t.s2 = ramp(-(1 << 17), 12345);
+  t.st = sum_thr(t.s1, l.nb, t.s2);
+  t.zx = int(rng() % 256) - 128;
+  t.z7 = int(rng() % 256) - 128;
+  {
+    const int64_t a0 = -128 - t.zx, a1 = 127 - t.zx, b0 = -128 - t.z7, b1 = 127 - t.z7;
+    t.mt = quant_thr(std::min({a0 * b0, a0 * b1, a1 * b0, a1 * b1}),
+                     std::max({a0 * b0, a0 * b1, a1 * b0, a1 * b1}));
+  }
+  t.a1 = ramp(-(1 << 16), -(3 << 25));
+  t.a2 = ramp(1 << 20, 1 << 26);
+  t.at = sum_thr(t.a1, 256, t.a2);
   t.sqall.resize(65536);
   for (int m = 0; m < 256; ++m)
     for (int x = 0; x < 256; ++x)
       t.sqall[m * 256 + x] = uint8_t(std::clamp(std::abs(x - m) - 128 + int(rng() % 3), -128, 127));
-  for (auto* v : {&t.subtab, &t.mul, &t.addtab, &t.t129}) v->resize(65536);
-  t.subtab.resize(l.nb * 256);
+  t.t129.resize(65536);
   t.t127.resize(256 * l.n);
   t.rsqtab.resize(256);
   t.rsqok.assign(256, 1);
   t.idx.resize(l.n);
-  for (auto* v : {&t.subtab, &t.mul, &t.addtab, &t.t129, &t.t127, &t.rsqtab})
+  for (auto* v : {&t.t129, &t.t127, &t.rsqtab})
     for (auto& b : *v) b = byte();
   for (auto& b : t.idx) b = uint8_t(rng() % l.nb);
   const auto thresholds = [&](int lo, int hi) {
@@ -597,7 +648,7 @@ Job StageLn(Sim& sim, const LnLayout& l, LnTables& t, uint32_t seed) {
     int32_t sum = 0, sum2 = 0;
     for (int c = 0; c < l.n; ++c) {
       const uint8_t a = x[r * l.n + c], b = o[r * l.n + c];
-      row[c] = l.fused ? t.addx[(a ^ 0x80) * 256 + (b ^ 0x80)] : a;
+      row[c] = l.fused ? uint8_t(Quant(t.xt, t.x1[a ^ 0x80] + t.x2[b ^ 0x80], 30) ^ 0x80) : a;
       sum += S8(row[c]);
     }
     const int mean = ThresholdIndex(t.thr1, sum);
@@ -608,33 +659,45 @@ Job StageLn(Sim& sim, const LnLayout& l, LnTables& t, uint32_t seed) {
     for (int c = 0; c < l.n; ++c) {
       const uint8_t t7 = t.t127[rs * l.n + c];
       const uint8_t t9 = t.t129[mean * 256 + (t7 ^ 0x80)];
-      const uint8_t t130 = t.subtab[t.idx[c] * 256 + (t9 ^ 0x80)];
-      const uint8_t t128 = t.mul[(t7 ^ 0x80) * 256 + (row[c] ^ 0x80)];
-      y[r * l.n + c] = t.addtab[(t128 ^ 0x80) * 256 + (t130 ^ 0x80)];
+      const int t130 = Quant(t.st, t.s1[t.idx[c]] + t.s2[t9 ^ 0x80], 30);
+      const int t128 = Quant(t.mt, (S8(row[c]) - t.zx) * (S8(t7) - t.z7), 18);
+      y[r * l.n + c] = uint8_t(Quant(t.at, t.a1[t128] + t.a2[t130], 30) ^ 0x80);
     }
   }
 
+  const uint32_t zp = uint32_t(uint8_t(t.zx)) | uint32_t(uint8_t(t.z7)) << 8;
   const std::array<uint32_t, 24> desc{
       1, 4u | (l.fused ? 8u : 0u), l.x, l.o, l.y, l.small, uint32_t(l.rows), uint32_t(l.n),
-      uint32_t(l.nb), 0, l.x_stride, l.fused ? l.o_stride : 0, l.y_stride,
-      l.addx, l.subtab, l.mul, l.addtab, l.sqall, l.t127, l.t129, 0, 0, 0, 0};
+      0, 0, l.x_stride, l.fused ? l.o_stride : 0, l.y_stride,
+      zp, 0, 0, 0, l.sqall, l.t127, l.t129, 0, 0, 0, 0};
   for (size_t i = 0; i < desc.size(); ++i)
     for (int b = 0; b < 4; ++b) put(l.desc + 4 * i + b, uint8_t(desc[i] >> (8 * b)), 1);
-  if (l.fused) table(t.addx, 65536, l.addx, 4);
-  table(t.subtab, t.subtab.size(), l.subtab, 5);
-  table(t.mul, 65536, l.mul, 6);
-  table(t.addtab, 65536, l.addtab, 7);
   table(t.sqall, 65536, l.sqall, 8);
   table(t.t127, t.t127.size(), l.t127, 9);
   table(t.t129, 65536, l.t129, 10);
-  for (int i = 0; i < 256; ++i)
-    for (int b = 0; b < 4; ++b) {
-      put(l.small + 4 * i + b, uint8_t(uint32_t(t.thr1[i]) >> (8 * b)), 11);
-      put(l.small + 1024 + 4 * i + b, uint8_t(uint32_t(t.thr2[i]) >> (8 * b)), 11);
-    }
+  // Small-table block (DESIGN.md): 13 regions of 1 KB; the X regions (10..12)
+  // only for a fused job.
+  const auto words = [&](const std::vector<int32_t>& v, uint32_t at) {
+    for (int i = 0; i < 256; ++i)
+      for (int b = 0; b < 4; ++b) put(at + 4 * i + b, uint8_t(uint32_t(v[i]) >> (8 * b)), 11);
+  };
+  words(t.thr1, l.small);
+  words(t.thr2, l.small + 1024);
   table(t.rsqtab, 256, l.small + 2048, 11);
   table(t.rsqok, 256, l.small + 2304, 11);
   table(t.idx, l.n, l.small + 2560, 11);
+  words(t.s1, l.small + 3072);
+  words(t.s2, l.small + 4096);
+  words(t.st, l.small + 5120);
+  words(t.mt, l.small + 6144);
+  words(t.a1, l.small + 7168);
+  words(t.a2, l.small + 8192);
+  words(t.at, l.small + 9216);
+  if (l.fused) {
+    words(t.x1, l.small + 10240);
+    words(t.x2, l.small + 11264);
+    words(t.xt, l.small + 12288);
+  }
 
   Job job{sim.ddr, std::vector<uint8_t>(kDdrSize), l.y, 0, l.rows * l.n};
   for (int r = 0; r < l.rows; ++r)
@@ -1078,8 +1141,8 @@ int main(int argc, char** argv) {
     // Dirty tables and rows in the CPU cache, stale Y lines (CPU view).
     l = LnLayout{};
     const auto job = StageLn(sim, l, t, 23);
-    MakeDirty(sim, l.small, 2560 + 512);
-    MakeDirty(sim, l.mul + 1000, 3000);
+    MakeDirty(sim, l.small, 13312);
+    MakeDirty(sim, l.sqall + 1000, 3000);
     MakeDirty(sim, l.x + 512, 1024);
     for (uint32_t a = l.y; a < l.y + 9 * 512; a += 32) sim.CpuRead(a);
     sim.coherence_delay = 200;
@@ -1089,8 +1152,9 @@ int main(int argc, char** argv) {
     sim.coherence_delay = 5;
 
     // Bad descriptors are rejected before any DDR write.
-    const std::array<std::pair<int, uint32_t>, 6> bad{{{1, 4u | 8u | 16u},
-        {7, 513}, {8, 257}, {17, l.sqall + 2}, {18, 0x6ffffff0u}, {12, 511}}};
+    const std::array<std::pair<int, uint32_t>, 8> bad{{{1, 4u | 8u | 16u},
+        {7, 513}, {8, 1}, {13, 0x10000u}, {15, 4}, {17, l.sqall + 2}, {18, 0x6ffffff0u},
+        {12, 511}}};
     for (const auto& [word, value] : bad) {
       StageLn(sim, l, t, 24);
       sim.PutWord(l.desc + 4 * word, value);
@@ -1103,7 +1167,7 @@ int main(int argc, char** argv) {
 
     // Read / write faults in the engine's table loads and row output.
     StageLn(sim, l, t, 25);
-    sim.inject_read_error = l.mul + 40000;
+    sim.inject_read_error = l.small + 9000;
     Require(sim.Start(l.desc) == kAccepted && sim.Wait() == kReadError, "LN read fault");
     sim.inject_read_error.reset();
     StageLn(sim, l, t, 26);

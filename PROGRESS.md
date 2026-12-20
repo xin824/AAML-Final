@@ -408,3 +408,39 @@ test 0 逐 job（`-DNPU_JOB_PROF`，同一種工作的 cycles 加總）：
 - Verilator 的 DDR 模型延遲只有 3–14 cycles，所以模擬中三版 cycles 只在雜訊範圍內變動，必須上板量。
 - 驗證：`make -C Platform/hw/tests/npu test` 99 項 PASS；上板 5/5 PASS。`abi_test.cc` 的讀取 burst 檢查原本是自訂的 ≤16 beats，改為 AXI4 的上限（≤256 beats、不跨 4 KiB），並把模型中 malformed 標記移到較高位元，讓 256 beats 也能正確模擬。
 - 資源：LUT 68.2%、slice 95.9%、BRAM 73.0%、DSP 96.7%。
+
+### LayerNorm 門檻量化（2026-12-20）
+
+以 `7888418`（V3，80 MHz，889 ms）為基準，全部用 Vivado 2024.1 build、同一塊板子。
+
+**為什麼慢。** V3 的 test 0 中，15 個 LayerNorm 工作（125×512）共 2,140,140 cycles，每個 121K–177K。每個工作開始時要把殘差 ADD、SUB、`MUL(x, t127)`、最終 ADD 的查找表（各 64 KB，SUB 只讀用到的列）讀進 GEMM 的 W 緩衝，約 213 KB，板上約 5.3 萬 cycles。
+
+**作法。** 這 4 步都是把一個整數 requantize 成 int8：ADD／SUB 是兩個運算元各自換算後的和，MUL 是 `(x−zx)(t7−z7)`。requantize 對該整數單調不減，所以結果就是「滿足 `thr[i] ≤ v` 的最大 `i`」減 128，255 個門檻即可精確表示。
+
+- 每一步改用兩個 256 項的 int32 表（一塊 BRAM），再接 8 級管線化的門檻二分搜尋（第 j 級的 2^j 個門檻放在 LUTRAM）。MUL 用一個 DSP。
+- kernel 在 Prepare 用 TFLM 參考運算算出表和門檻。
+- 每個工作只讀一塊 13,312 bytes 的參數區。LayerNorm 不再借用 GEMM 的 W 緩衝，`npu_gemm.v` 的查表埠和 dispatcher 的對應 mux 都拿掉。
+- LAYERNORM descriptor 格式改變（`DESIGN.md` §1），矩陣工作不變。
+
+**載入在途數。** 只做門檻量化（A 版）後，同樣是 125×512 的工作，板上仍在 73K–126K 之間，而 Verilator 只要 73,272。V3 的資料裡，兩個查表 miss 次數相同的工作也差了 55K，所以原因不是 miss。
+
+- 載入端原本最多只讓 2 個 64-byte 片段在途。板上讀取來回約 80 cycles，含殘差 ADD 的一列（1 KB）要約 640 cycles 才讀完，比輸出段的每列 535 cycles（n+23）慢。
+- Verilator 的 DDR 延遲只有 3–14 cycles，所以模擬中看不出來。
+- B 版只把上限改成 4 個（256 bytes），其餘和 A 版相同。
+
+| 版本 | WNS | WHS | 5 筆推論總 cycles | UART 時間 | test 0 LayerNorm ×15 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| V3 `7888418` | +0.118 ns | +0.013 ns | 71,142,652 | 889 ms | 2,140,140 |
+| A：門檻量化，載入 2 片在途 | +0.021 ns | +0.010 ns | 67,365,070 | 842 ms | 1,388,825（−35.1%） |
+| **B（本版）：載入 4 片在途** | **+0.021 ns** | **+0.013 ns** | **66,079,836** | **825 ms（−7.1%）** | **1,142,229（−46.6%）** |
+
+- B 版 15 個工作中有 14 個在 73.2K–78.0K，接近 Verilator 的 73,272，也就是輸出段每 cycle 1 個元素的上限。A 版有 10 個在 90K–126K。
+- 剩下 LN0（embedding 之後的第一個）約 99.9K，原因還沒查。
+- 其他工作的 cycles 幾乎不變（FFN2 約少 1%）。
+- 驗證：
+  - host_sim 用原始模型跑 5 筆 public 和 30 筆隨機輸入，BIT-EXACT（70 個值 0 個不同），LayerNorm 仍全部走 NPU（每次推論 65 個工作）。
+  - host 版的 Prepare 對每個 LayerNorm op，把門檻算出的結果和原本 4 張 64 KB 表逐項比對（各 65,536 項）。故意改壞一個門檻時 Prepare 會失敗。
+  - `make -C Platform/hw/tests/npu test` 99 項 PASS。`abi_test.cc` 改用新格式，含結構化的門檻、錯誤 descriptor 和讀取錯誤注入。
+  - 上板 A、B 兩版都是 5/5 PASS。
+- 資源（B，和 V3 比）：LUT 69.9%（+1,092，其中 LUTRAM +804）、slice 94.4%、BRAM 75.2%（+3 RAMB36）、DSP 233（+1）。
+- WNS 從 +0.118 降到 +0.021 ns，仍非負，但餘量變小。

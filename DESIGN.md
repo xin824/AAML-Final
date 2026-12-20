@@ -43,12 +43,13 @@ C 填寫 descriptor，NPU 自行讀取。格式是 24 個 little-endian 32-bit w
 | Word | 內容 |
 | --- | --- |
 | 2、3、4 | X、other（bit 3 = 0 時填 X）、Y 的位址 |
-| 5 | 小表區塊（4-byte 對齊，`2560 + n` bytes）：`int32 thr1[256]`、`int32 thr2[256]`、`int8 rsqtab[256]`、`uint8 rsqok[256]`、`uint8 idx[n]`（欄 c 使用 SUB 表的第幾列） |
-| 6、7、8 | 列數（1–125）、每列元素數 n（1–512）、SUB 表列數（1–256） |
+| 5 | 小表區塊（4-byte 對齊，13,312 bytes，每 1 KB 一區）：`int32 thr1[256]`、`int32 thr2[256]`；`int8 rsqtab[256]`、`uint8 rsqok[256]`、`uint8 idx[n]`（欄 c 用 `s1` 的第幾項）；之後依序為 `s1`、`s2`、`thrS`、`thrM`、`a1`、`a2`、`thrA`、`x1`、`x2`、`thrX`，都是 `int32[256]`（門檻表第 0 項不用；`x*` 三區只有 bit 3 = 1 時讀取） |
+| 6、7 | 列數（1–125）、每列元素數 n（1–512） |
 | 10、11、12 | X、other、Y 的 row stride；other 的 stride 為 0 表示所有列共用同一列 |
-| 13–19 | 依序為 ADD、SUB、MUL、最終 ADD、SQDIFF、`MUL(r, gamma)`、`MUL(mean, ·)` 的查找表位址（4-byte 對齊） |
+| 13 | `MUL(x, t127)` 的 zero point：bits [7:0] 為 x 的 `zx`、bits [15:8] 為 t127 的 `z7`（int8），bits [31:16] 為 0 |
+| 17–19 | 依序為 SQDIFF、`MUL(r, gamma)`、`MUL(mean, ·)` 的 `[列][欄]` int8 查找表位址（4-byte 對齊） |
 
-所有表都是 kernel 在 Prepare 用 TFLM 參考運算建好的 `[列][欄]` int8 表，索引為 int8 值 + 128；引擎只查表、加總和比較門檻，所以和 CPU kernel 逐 bit 相同。某列的 variance 沒有對應的 RSQRT（`rsqok = 0`）時以 `0x0503` 結束。
+每列：`x = bit 3 ? QX(x1[X+128] + x2[other+128]) : X`；mean、variance 由 `thr1`、`thr2` 二分搜尋，r 查 `rsqtab`；`t7`、`t9` 查 17–19 的表；`t130 = QS(s1[idx[c]] + s2[t9+128])`、`t128 = QM((x−zx)(t7−z7))`、`y = QA(a1[t128+128] + a2[t130+128])`。`QT(v)` 為滿足 `thrT[i] ≤ v` 的最大 `i`（1–255，沒有則為 0）減 128，以 30-bit（QM 為 18-bit）二補數比較。殘差 ADD、SUB、`MUL(x, t127)`、最終 ADD 都是把一個整數（兩個運算元各自換算後的和，或乘積）requantize，而 requantize 對該整數單調不減，所以 255 個門檻就能精確表示；kernel 在 Prepare 用 TFLM 參考運算算出這些表和門檻（host 版另外逐項比對原本的 64 KB 表），因此和 CPU kernel 逐 bit 相同。某列的 variance 沒有對應的 RSQRT（`rsqok = 0`）時以 `0x0503` 結束。
 
 **SOFTMAX 工作**（flags = 16）對 X 的每一列做 int8 softmax，使用以下欄位，其餘必須為 0：
 
@@ -111,9 +112,9 @@ A 依[模板的 MultiplyByQuantizedMultiplier](./tflite-micro/tensorflow/lite/ke
 
 **FC 在 M≥32 時改成 X 常駐。** 整個 X（M≤125 列，每列 K bytes）只載入一次，放進 W 緩衝當成它的欄；W 的列每 7 個一組（7 個輸出特徵）連同這 7 筆 Qparams 依序流經 X slots。這時 microtile 的列是輸出特徵、欄是 token，結果逐欄讀出，同一個 token 的 7 個特徵是 Y 中連續的 bytes。X 和 W 都只從 DDR 讀一次；W 常駐時 X 要每個 W slab 重讀一次，K=2048 的 FFN2 因此受頻寬限制。運算和捨入完全相同，只是排程方向不同。
 
-**LayerNorm 引擎（B，`npu_ln.v`）。** LAYERNORM 工作不用 PE，改把 4 張 64 KB 隨機查找表（殘差 ADD、SUB、`MUL(x, t127)`、最終 ADD）載入 GEMM 的 W 緩衝；每張表占 4 個 bank，因此每 cycle 每張表可查一次，彼此不衝突。每列依序：讀 X／other 查 ADD 表並加總 → 門檻二分搜尋得 mean → 讀該 mean 的 SQDIFF 列、每 cycle 4 個元素加總 → 二分搜尋得 variance 與 r → 讀該 r 的 `MUL(r, gamma)` 列 → 每 cycle 1 個元素查三張表輸出 Y。mean 與 r 和上一列相同時不重讀該列的表。GEMM 與 LayerNorm 共用讀寫 DMA，兩種工作不會同時執行。
+**LayerNorm 引擎（B，`npu_ln.v`）。** LAYERNORM 工作不用 PE。殘差 ADD、SUB、`MUL(x, t127)`、最終 ADD 四步各由一個量化單元算出：兩個 256 項的 int32 運算元表放在一塊 block RAM（`npu_ln_pair`，下一個 cycle 給出兩項），相加（`MUL` 用一個 9×9 乘法）後進入 8 級管線化的門檻二分搜尋（`npu_ln_q`，第 j 級用自己 LUTRAM 中的 2^j 個門檻），每 cycle 可接受一個輸入。工作開始時只用一個 DMA 命令讀入 13 KB 的小表區塊（原本要讀 4 張 64 KB 表，約 5 萬 cycles）。每列依序：讀 X／other 經 QX 得 x 並加總 → 門檻二分搜尋得 mean → 讀該 mean 的 SQDIFF 列、每 cycle 4 個元素加總 → 二分搜尋得 variance 與 r → 讀該 r 的 `MUL(r, gamma)` 列 → 每 cycle 1 個元素經 QS、QM、QA 輸出 Y。mean 與 r 和上一列相同時不重讀該列的表。GEMM 與 LayerNorm 共用讀寫 DMA，兩種工作不會同時執行。
 
-LayerNorm 引擎以列為單位分成三段管線，同時處理三列：載入端以 64-byte 為單位讀第 r+2 列的 X／other（最多 2 筆在途），第一段在資料到達時就查 ADD 表、加總並寫入 x；第二段對第 r+1 列做 mean 搜尋、讀 SQDIFF 列並加總、variance／r 搜尋、讀 `MUL(r, gamma)` 列；輸出段對第 r 列每 cycle 查三張表寫出 Y。a/b 列緩衝、t7／t9 列和 SQDIFF 標記各有兩組，x 有三組，各段只在交接時切換。第二段的表列讀取優先於載入端使用讀 DMA。查表次數和順序與原本相同，所以輸出逐 byte 相同；125×512 的工作從 291,282 降到 159,960 cycles，瓶頸在輸出段（每列約 519 cycles）。
+LayerNorm 引擎以列為單位分成三段管線，同時處理三列：載入端以 64-byte 為單位讀第 r+2 列的 X／other（最多 4 筆、256 bytes 在途：板上讀取來回約 80 cycles，只有 2 筆時，含殘差 ADD 的一列（X 與 other 共 1 KB）要約 640 cycles 才讀完，比輸出段每列的 n+23 cycles 慢），第一段在資料到達時就經 QX（11 級）、加總並寫入 x；第二段對第 r+1 列做 mean 搜尋、讀 SQDIFF 列並加總、variance／r 搜尋、讀 `MUL(r, gamma)` 列；輸出段對第 r 列每 cycle 處理一個元素（22 級：QS 與 QM 並行，再接 QA），寫出 Y。a/b 列緩衝、t7／t9 列和 SQDIFF 標記各有兩組，x 有三組，各段只在交接時切換；輸出段因寫入反壓暫停時整條管線一起暫停，第一段的 QX 不受影響。第二段的表列讀取優先於載入端使用讀 DMA。Verilator 中 125×512 的工作從 159,702 降到 73,272 cycles；板上 test 0 的 15 個 LN 工作有 14 個在 73.2K–78.0K cycles。
 
 **SOFTMAX 引擎（B，`npu_softmax.v`）。** 每列四步：讀入時查 `lut` 並求最大值；每 cycle 4 個元素查 `exp_acc` 並加總；算倒數；每 cycle 輸出 1 個元素。倒數的 7 次乘法和每個輸出的乘法都送進 GEMM 的 requant 管線（SRDHM、RoundingDivideByPOT、加 zero-point、clamp 正好相同），不另外使用 DSP。兩個列緩衝交替使用，計算目前這一列時載入下一列。
 

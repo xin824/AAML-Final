@@ -1,22 +1,26 @@
 `timescale 1ns / 1ps
 
 // B: LayerNorm engine. Runs the fused int8 LayerNorm (custom op
-// AAML_LAYERNORM) purely by table lookup, with the tables the CPU kernel
-// builds in Prepare (tflm_patches/.../aaml_layernorm.cc), so each output
-// byte equals the CPU kernel's. For each row r of n int8 values:
-//   x    = fused ? addx[a ^ 80][b ^ 80] : a     (a = X row, b = other row)
+// AAML_LAYERNORM) with the tables and thresholds the CPU kernel builds in
+// Prepare (tflm_patches/.../aaml_layernorm.cc), so each output byte equals
+// the CPU kernel's. For each row r of n int8 values:
+//   x    = fused ? QX(x1[a ^ 80] + x2[b ^ 80]) : a   (a = X row, b = other row)
 //   mean = thr1 search of sum(x)                (largest i with thr1[i] <= sum)
 //   var  = thr2 search of sum(sqall[mean][x ^ 80]); rsqok[var] must be 1
 //   r    = rsqtab[var] ^ 80;  t7 = t127all[r][c];  t9 = t129all[mean][t7 ^ 80]
-//   y[c] = addtab[mul128[t7 ^ 80][x[c] ^ 80] ^ 80][subtab[idx[c]][t9 ^ 80] ^ 80]
-// ("^ 80" maps an int8 byte to its table index v + 128).
+//   t130 = QS(s1[idx[c]] + s2[t9 ^ 80]);  t128 = QM((x[c] - zx) * (t7 - z7))
+//   y[c] = QA(a1[t128 ^ 80] + a2[t130 ^ 80])
+// ("^ 80" maps an int8 byte to its table index v + 128). QT(raw) is i - 128
+// for the largest i with thrT[i] <= raw (thrT[0] = -inf): the residual ADD,
+// SUB(beta, t129), MUL(x, t127) and the final ADD each requantize one
+// integer that is a sum (or product) of per-operand values, and the
+// requantization is monotone in it, so 255 thresholds give it exactly.
 //
-// The four 64 KB tables addx, subtab, mul128 and addtab (T0..T3) are loaded
-// once per job into the GEMM's idle W buffers: table T owns W banks
-// 4T..4T+3, so every table answers one lookup per cycle (lk_idx -> lk_data,
-// two cycles later). Everything smaller lives in LUTRAM here. Rows stream
-// through the shared AXI read DMA (up to 4 bytes per beat) and leave as
-// 16-byte write segments.
+// Everything lives on chip: thresholds in LUTRAM (npu_ln_q), the per-operand
+// int32 tables in three block RAMs (npu_ln_pair), the rest in LUTRAM. One
+// DMA command loads the small-table block per job; rows stream through the
+// shared AXI read DMA (up to 4 bytes per beat) and leave as 16-byte write
+// segments.
 module npu_ln (
     input  wire clk, rst_n,
     input  wire start,              // one cycle; the job inputs hold until done
@@ -30,9 +34,8 @@ module npu_ln (
     input  wire [31:0] x_addr, o_addr, y_addr, small_addr,
     input  wire [31:0] rows,
     input  wire [31:0] n,           // 1..512
-    input  wire [31:0] nb,          // subtab rows, 1..256
     input  wire [31:0] x_stride, o_stride, y_stride,   // o_stride 0: one row
-    input  wire [31:0] addx_addr, subtab_addr, mul_addr, addtab_addr,
+    input  wire [15:0] mul_zp,      // {z7, zx}: MUL(x, t127) zero points (int8)
     input  wire [31:0] sqall_addr, t127_addr, t129_addr,
 
     // AXI read DMA (byte mode, multi-byte beats).
@@ -46,19 +49,6 @@ module npu_ln (
     input  wire [31:0] rd_pack,
     input  wire        rd_last,
 
-    // Table loads into the GEMM W buffers.
-    output reg         tw_valid, tw_slot,
-    output reg  [5:0]  tw_col,
-    output reg  [10:0] tw_k,
-    output reg  [31:0] tw_data,
-    output reg  [2:0]  tw_cnt,
-    input  wire        tw_ready,
-
-    // Table lookups (index [15:0] = {row, column} of a 256 x 256 table).
-    output wire        lk_en,
-    output wire [15:0] lk_idx0, lk_idx1, lk_idx2, lk_idx3,
-    input  wire [7:0]  lk_data0, lk_data1, lk_data2, lk_data3,
-
     // Y segments.
     output reg         seg_valid,
     input  wire        seg_ready,
@@ -69,14 +59,20 @@ module npu_ln (
     // ---------------------------------------------------------------- loads
     // Each queue item is one DDR span (one DMA command). Items complete in
     // order; the data side writes byte `pos` = item base + offset to `dest`.
-    localparam [3:0] D_T0 = 4'd0, D_T1 = 4'd1, D_T2 = 4'd2, D_T3 = 4'd3,
-                     D_SMALL = 4'd4, D_A = 4'd5, D_B = 4'd6, D_A1 = 4'd7,
+    localparam [3:0] D_SMALL = 4'd4, D_A = 4'd5, D_B = 4'd6, D_A1 = 4'd7,
                      D_SQ = 4'd8, D_T9 = 4'd9, D_T7 = 4'd10, D_B1 = 4'd11;
     // D_A / D_B load bank 0 of the a / b row buffers, D_A1 / D_B1 bank 1.
-    // Small-table block at small_addr: thr1 (256 int32), thr2 (256 int32),
-    // rsqtab (256 int8), rsqok (256 uint8), idx (n uint8: subtab row of c).
+    // Small-table block at small_addr, in 1 KB regions: thr1 (256 int32),
+    // thr2 (256 int32), {rsqtab (256 int8), rsqok (256 uint8), idx (n uint8,
+    // the s1 entry of column c)}, then the regions R_* below (256 int32
+    // each; a threshold table's entry 0 is unused). The X regions come last
+    // and are loaded only for a fused job.
     localparam [15:0] SM_THR2 = 16'd1024, SM_RSQ = 16'd2048, SM_OK = 16'd2304,
-                      SM_IDX = 16'd2560;
+                      SM_IDX = 16'd2560, SM_Q = 16'd3072,
+                      SM_BYTES = 16'd10240, SM_BYTES_FUSED = 16'd13312;
+    localparam [3:0] R_S1 = 4'd3, R_S2 = 4'd4, R_ST = 4'd5, R_MT = 4'd6,
+                     R_A1 = 4'd7, R_A2 = 4'd8, R_AT = 4'd9,
+                     R_X1 = 4'd10, R_X2 = 4'd11, R_XT = 4'd12;
 
     reg [3:0]  cq_dest [0:3];
     reg [31:0] cq_addr [0:3];
@@ -94,7 +90,8 @@ module npu_ln (
     reg [31:0] push_addr;
     reg [15:0] push_len, push_base;
     wire can_push = cq_cnt != 4 && !push;
-    wire loads_pending = cq_cnt != 0 || dq_cnt != 0 || push || tw_valid;
+    reg sm_we;
+    wire loads_pending = cq_cnt != 0 || dq_cnt != 0 || push || sm_we;
 
     assign rd_cmd_valid = cq_cnt != 0 && dq_cnt != 8 && !abort;
     assign rd_cmd_addr = cq_addr[cq_rd];
@@ -103,23 +100,22 @@ module npu_ln (
 
     reg [15:0] off;
     wire [3:0] dest = dq_dest[dq_rd];
-    wire to_w = dest[3:2] == 2'b00;
-    assign rd_ready = dq_cnt != 0 && (!to_w || tw_ready);
+    assign rd_ready = dq_cnt != 0;
     wire rd_fire = rd_valid && rd_ready;
     wire [15:0] pos = dq_base[dq_rd] + off;
 
-    // Table writes leave one cycle after the beat arrives (timing: the
-    // queue read and the 16-bit add above fed the W BRAMs' write enables).
-    // During a LayerNorm job the GEMM is idle, so tw_ready is always 1 and
-    // a registered write is never refused. loads_pending covers it, so the
-    // lookups (J_RUN) start only after the last table byte is written.
+    // Entries of the regions R_* (one aligned 4-byte beat each) are written
+    // one cycle after the beat arrives (timing: the queue read and the 16-bit
+    // add above feed many write enables). loads_pending covers the write, so
+    // the rows (J_RUN) start only after the last entry is written.
+    reg [3:0] sm_reg;
+    reg [7:0] sm_k;
+    reg [29:0] sm_val;
     always @(posedge clk) begin
-        tw_valid <= rst_n && !abort && rd_fire && to_w;
-        tw_slot <= pos[15];
-        tw_col <= {pos[14:13], dest[1:0], pos[12:11]};
-        tw_k <= pos[10:0];
-        tw_data <= rd_pack;
-        tw_cnt <= rd_cnt;
+        sm_we <= rst_n && !abort && rd_fire && dest == D_SMALL && pos >= SM_Q;
+        sm_reg <= pos[13:10];
+        sm_k <= pos[9:2];
+        sm_val <= rd_pack[29:0];
     end
 
     always @(posedge clk) begin
@@ -214,7 +210,8 @@ module npu_ln (
             if (dma_we && dest == D_B1) b1_mem[dma_wa] <= dma_wd;
             if (dma_we && dest == D_T7 && !t7_wb) t70_mem[dma_wa] <= dma_wd;
             if (dma_we && dest == D_T7 && t7_wb) t71_mem[dma_wa] <= dma_wd;
-            if (dma_we && dest == D_SMALL && pos >= SM_IDX) ix_mem[dma_wa] <= dma_wd;
+            if (dma_we && dest == D_SMALL && pos >= SM_IDX && pos < SM_Q)
+                ix_mem[dma_wa] <= dma_wd;
             if (x_we && xb1 == 2'd0) x0_mem[x_wa] <= x_wd;
             if (x_we && xb1 == 2'd1) x1_mem[x_wa] <= x_wd;
             if (x_we && xb1 == 2'd2) x2_mem[x_wa] <= x_wd;
@@ -318,11 +315,14 @@ module npu_ln (
     function signed [17:0] sx(input [7:0] v);
         sx = {{10{v[7]}}, v};
     endfunction
+    function signed [8:0] sx9(input [7:0] v);
+        sx9 = {v[7], v};
+    endfunction
 
     // ------------------------------------------------------------- control
     // The rows flow through four parts:
     //   loader (ls)   queues each row's input(s) into a free a/b bank, in
-    //                 64-byte pieces with at most two in the DMA at a time;
+    //                 64-byte pieces with at most four in the DMA at a time;
     //   pass 1 (ps)   runs the fused ADD (or copies a) into the row's x bank
     //                 and sums the row, as the bytes arrive;
     //   stage 2 (s2)  finds mean, variance and r, loads the SQDIFF, t129all
@@ -331,9 +331,9 @@ module npu_ln (
     //   output (o_run) runs pass 3 from on-chip data only.
     // Pass 1, stage 2 and the output pass hand a row on when the next part is
     // free. Stage 2's loads go first in the DMA queue; the loader's small
-    // pieces keep them from waiting long behind a whole row. The table
-    // lookups have one enable (lk_en): when the output pass stalls on a full
-    // write channel, pass 1 holds with it.
+    // pieces keep them from waiting long behind a whole row. When the output
+    // pass stalls on a full write channel, its whole pipeline (QS, QM, QA)
+    // holds; pass 1 has its own QX and never stalls.
     localparam [2:0] J_IDLE = 3'd0, J_TAB = 3'd1, J_TABW = 3'd2, J_RUN = 3'd3,
                      J_ERR = 3'd4;
     localparam [1:0] L_IDLE = 2'd0, L_WAIT = 2'd1, L_A = 2'd2, L_B = 2'd3;
@@ -348,8 +348,6 @@ module npu_ln (
     reg o_run;                 // the output pass works on a row
     assign idle = jstate == J_IDLE;
 
-    reg [2:0] tab;             // table being queued
-    reg tab_half;              // second 32 KB half of a full table
     reg [31:0] rows_l;         // rows the loader has started
     reg [31:0] rows_p;         // pass 1's row
     reg [31:0] rows_out;       // rows the output pass finished
@@ -398,17 +396,11 @@ module npu_ln (
                    push_dest == D_B || push_dest == D_B1;
     wire dest_ld = dest == D_A || dest == D_A1 || dest == D_B || dest == D_B1;
     wire tr_busy = tr_out != 0 || (push && push_tr);
-    wire ld_room = ld_out + {2'b0, push && push_ld} < 3'd2;
+    wire ld_room = ld_out + {2'b0, push && push_ld} < 3'd4;
 
     // ---------------- DMA command requests and arbitration
-    // Stage 2 first, else the table loads at the start of the job or the
-    // loader's pieces.
-    wire [31:0] tab_base = tab == 3'd0 ? addx_addr :
-                           tab == 3'd1 ? subtab_addr :
-                           tab == 3'd2 ? mul_addr : addtab_addr;
-    wire [31:0] tab_bytes = tab == 3'd1 ? {nb[23:0], 8'b0} : 32'd65536;
-    wire tab_full = tab_bytes > 32'd32768;
-
+    // Stage 2 first, else the small-table block at the start of the job or
+    // the loader's pieces.
     reg        r2_req, r1_req;
     reg [3:0]  r2_dest, r1_dest;
     reg [31:0] r2_addr, r1_addr;
@@ -435,18 +427,10 @@ module npu_ln (
         r1_len = {6'b0, l_len}; r1_base = {6'b0, l_off};
         if (jstate == J_TAB) begin
             r1_req = 1'b1;
-            if (tab == 3'd4) begin
-                r1_dest = D_SMALL;
-                r1_addr = small_addr;
-                r1_len = SM_IDX[15:0] + n[15:0];
-                r1_base = 16'd0;
-            end else begin
-                r1_dest = {2'b00, tab[1:0]};
-                r1_addr = tab_base + (tab_half ? 32'd32768 : 32'd0);
-                r1_base = tab_half ? 16'h8000 : 16'd0;
-                r1_len = !tab_full ? tab_bytes[15:0] :
-                         tab_half ? tab_bytes[15:0] - 16'h8000 : 16'h8000;
-            end
+            r1_dest = D_SMALL;
+            r1_addr = small_addr;
+            r1_len = fused ? SM_BYTES_FUSED : SM_BYTES;
+            r1_base = 16'd0;
         end else if (jstate == J_RUN && ls == L_A && ld_room) begin
             r1_req = 1'b1;
             r1_dest = lb ? D_A1 : D_A;
@@ -459,14 +443,29 @@ module npu_ln (
     wire g2 = can_push && r2_req;
     wire g1 = can_push && r1_req && !r2_req;
 
-    // Pass 1: buffer read -> T0 index -> data two cycles later (fused ADD),
-    // or a itself.
+    // ---------------- quantization units
+    // A unit's tables (pair) give the two operand values the cycle after
+    // their indices; their sum enters the threshold search (q), whose index
+    // comes 9 cycles later. Index i stands for the int8 value i - 128.
+    wire [29:0] x_v1, x_v2, s_v1, s_v2, a_v1, a_v2;
+    wire [7:0] x_i, s_i, m_i, y_i;
+    reg signed [17:0] m_p;
+
+    // Pass 1: buffer read (stage 1) -> QX (stage P1), or a itself.
+    localparam integer P1 = 11;
     reg [9:0] a_c;
-    reg a1_v, a2_v, a3_v;
-    reg [8:0] a1_c, a2_c, a3_c;
-    reg [7:0] a1_a, a1_b, a2_a, a3_a;
-    assign lk_idx0 = {a1_a ^ 8'h80, a1_b ^ 8'h80};
-    wire [7:0] p1_byte = fused ? lk_data0 : a3_a;
+    reg [P1:1] a_v;
+    reg [8:0] a_cs [1:P1];
+    reg [7:0] a_as [1:P1];
+    reg [7:0] a1_b;
+    npu_ln_pair x_tab (
+        .clk(clk), .we(sm_we && (sm_reg == R_X1 || sm_reg == R_X2)),
+        .wa({sm_reg == R_X2, sm_k}), .wd(sm_val), .en(1'b1),
+        .i1(a_as[1] ^ 8'h80), .i2(a1_b ^ 8'h80), .q1(x_v1), .q2(x_v2));
+    npu_ln_q #(.W(30)) x_search (
+        .clk(clk), .en(1'b1), .wr_en(sm_we && sm_reg == R_XT), .wr_k(sm_k),
+        .wr_val(sm_val), .raw(x_v1 + x_v2), .q(x_i));
+    wire [7:0] p1_byte = fused ? x_i ^ 8'h80 : a_as[P1];
 
     // Pass 2 (row SQDIFF sum): one x word per cycle.
     reg [7:0] w_c;
@@ -482,26 +481,43 @@ module npu_ln (
             if (w1_mask[q]) w1_sum = w1_sum + sx(w1_val[8 * q +: 8]);
     end
 
-    // Pass 3 (output): stages 1..6, all advance together.
+    // Pass 3 (output): stages 1..P3, all advance together (adv). Stage 1
+    // reads t7, x and idx; stage 2 t9 and the MUL operands; QS and QM give
+    // t130 and t128 at stage 12, QA gives y at stage 22.
+    localparam integer P3 = 22;
     reg [9:0] o_c;
-    reg [6:1] v;
-    reg [6:1] last;
-    reg [7:0] p1_t7, p1_x, p1_ix, p2_t9, p2_ix, p4_t128;
-    assign lk_idx2 = {p1_t7 ^ 8'h80, p1_x ^ 8'h80};
-    assign lk_idx1 = {p2_ix, p2_t9 ^ 8'h80};
-    assign lk_idx3 = {p4_t128 ^ 8'h80, lk_data1 ^ 8'h80};
+    reg [P3:1] v;
+    reg [P3:1] last;
+    reg [7:0] p1_t7, p1_x, p1_ix, p2_t9, p2_ix;
+    reg signed [8:0] m_a, m_b;
     reg [3:0] fill;
     reg [127:0] sbuf;
     reg [31:0] sbase;
-    wire emit = v[6] && (fill == 4'd15 || last[6]);
+    wire emit = v[P3] && (fill == 4'd15 || last[P3]);
     wire adv = !(emit && seg_valid && !seg_ready);
-    assign lk_en = adv;
     wire o_finish = o_run && adv && o_c == n[9:0] && v == 0;
     reg [127:0] sbuf_next;
     always @* begin
         sbuf_next = sbuf;
-        sbuf_next[8 * fill +: 8] = lk_data3;
+        sbuf_next[8 * fill +: 8] = y_i ^ 8'h80;
     end
+    npu_ln_pair s_tab (
+        .clk(clk), .we(sm_we && (sm_reg == R_S1 || sm_reg == R_S2)),
+        .wa({sm_reg == R_S2, sm_k}), .wd(sm_val), .en(adv),
+        .i1(p2_ix), .i2(p2_t9 ^ 8'h80), .q1(s_v1), .q2(s_v2));
+    npu_ln_q #(.W(30)) s_search (
+        .clk(clk), .en(adv), .wr_en(sm_we && sm_reg == R_ST), .wr_k(sm_k),
+        .wr_val(sm_val), .raw(s_v1 + s_v2), .q(s_i));
+    npu_ln_q #(.W(18)) m_search (
+        .clk(clk), .en(adv), .wr_en(sm_we && sm_reg == R_MT), .wr_k(sm_k),
+        .wr_val(sm_val[17:0]), .raw(m_p), .q(m_i));
+    npu_ln_pair a_tab (
+        .clk(clk), .we(sm_we && (sm_reg == R_A1 || sm_reg == R_A2)),
+        .wa({sm_reg == R_A2, sm_k}), .wd(sm_val), .en(adv),
+        .i1(m_i), .i2(s_i), .q1(a_v1), .q2(a_v2));
+    npu_ln_q #(.W(30)) a_search (
+        .clk(clk), .en(adv), .wr_en(sm_we && sm_reg == R_AT), .wr_k(sm_k),
+        .wr_val(sm_val), .raw(a_v1 + a_v2), .q(y_i));
 
     // Buffer read addresses.
     always @* begin
@@ -514,6 +530,7 @@ module npu_ln (
     end
 
     wire [1:0] xb1_next = xb1 == 2'd2 ? 2'd0 : xb1 + 2'd1;
+    integer pq;
 
     always @(posedge clk) begin
         push <= 1'b0;
@@ -527,7 +544,7 @@ module npu_ln (
             o_run <= 1'b0;
             seg_valid <= 1'b0;
             error <= 1'b0;
-            a1_v <= 0; a2_v <= 0; a3_v <= 0;
+            a_v <= 0;
             w1_v <= 0;
             v <= 0;
             tr_out <= 0;
@@ -554,25 +571,25 @@ module npu_ln (
             if (rd_fire && dest == D_B) b_cnt0 <= b_cnt0 + {7'b0, rd_cnt};
             if (rd_fire && dest == D_B1) b_cnt1 <= b_cnt1 + {7'b0, rd_cnt};
 
-            // ---------------- pass 1 pipeline (holds with the lookups)
-            if (lk_en) begin
-                a1_v <= 1'b0;
-                if (ps == P_RUN && a_c < n[9:0] && a_c < a_cnt &&
-                    (!fused || a_c < b_cnt)) begin
-                    a1_v <= 1'b1;
-                    a1_c <= a_c[8:0];
-                    a1_a <= byte_of(a_q, a_c[1:0]);
-                    a1_b <= byte_of(b_q, a_c[1:0]);
-                    a_c <= a_c + 10'd1;
-                end
-                a2_v <= a1_v; a2_c <= a1_c; a2_a <= a1_a;
-                a3_v <= a2_v; a3_c <= a2_c; a3_a <= a2_a;
-                if (a3_v) begin
-                    x_wr <= 1'b1;
-                    x_wr_at <= a3_c;
-                    x_wr_byte <= p1_byte;
-                    sum1 <= sum1 + sx(p1_byte);
-                end
+            // ---------------- pass 1 pipeline
+            a_v <= {a_v[P1-1:1], 1'b0};
+            if (ps == P_RUN && a_c < n[9:0] && a_c < a_cnt &&
+                (!fused || a_c < b_cnt)) begin
+                a_v[1] <= 1'b1;
+                a_cs[1] <= a_c[8:0];
+                a_as[1] <= byte_of(a_q, a_c[1:0]);
+                a1_b <= byte_of(b_q, a_c[1:0]);
+                a_c <= a_c + 10'd1;
+            end
+            for (pq = 2; pq <= P1; pq = pq + 1) begin
+                a_cs[pq] <= a_cs[pq - 1];
+                a_as[pq] <= a_as[pq - 1];
+            end
+            if (a_v[P1]) begin
+                x_wr <= 1'b1;
+                x_wr_at <= a_cs[P1];
+                x_wr_byte <= p1_byte;
+                sum1 <= sum1 + sx(p1_byte);
             end
 
             // ---------------- pass 2 pipeline
@@ -589,16 +606,18 @@ module npu_ln (
 
             // ---------------- pass 3 pipeline
             if (o_run && adv) begin
-                v <= {v[5:1], o_c < n[9:0]};
-                last <= {last[5:1], o_c[8:0] == n_last};
+                v <= {v[P3-1:1], o_c < n[9:0]};
+                last <= {last[P3-1:1], o_c[8:0] == n_last};
                 if (o_c < n[9:0]) o_c <= o_c + 10'd1;
                 p1_t7 <= byte_of(t7_q, o_c[1:0]);
                 p1_x <= byte_of(xo_q, o_c[1:0]);
                 p1_ix <= byte_of(ix_q, o_c[1:0]);
                 p2_t9 <= t9_q;
                 p2_ix <= p1_ix;
-                p4_t128 <= lk_data2;
-                if (v[6]) begin
+                m_a <= sx9(p1_x) - sx9(mul_zp[7:0]);
+                m_b <= sx9(p1_t7) - sx9(mul_zp[15:8]);
+                m_p <= m_a * m_b;
+                if (v[P3]) begin
                     sbuf <= sbuf_next;
                     fill <= fill + 4'd1;
                     if (emit) begin
@@ -620,8 +639,6 @@ module npu_ln (
             case (jstate)
                 J_IDLE: if (start) begin
                     error <= 1'b0;
-                    tab <= fused ? 3'd0 : 3'd1;
-                    tab_half <= 1'b0;
                     rows_l <= 0; rows_p <= 0; rows_out <= 0;
                     pb <= 1'b0;
                     xb1 <= 2'd0; xb2 <= 2'd3;
@@ -633,15 +650,8 @@ module npu_ln (
                     t7_val0 <= 1'b0; t7_val1 <= 1'b0;
                     jstate <= J_TAB;
                 end
-                // Queue the four big tables (32 KB halves; subtab nb rows)
-                // and the small block.
-                J_TAB: if (g1) begin
-                    if (tab == 3'd4) jstate <= J_TABW;
-                    else if (!tab_full || tab_half) begin
-                        tab <= tab + 3'd1;
-                        tab_half <= 1'b0;
-                    end else tab_half <= 1'b1;
-                end
+                // Queue the small-table block.
+                J_TAB: if (g1) jstate <= J_TABW;
                 J_TABW: if (!loads_pending) begin
                     ls <= L_WAIT;
                     ps <= P_WAIT;
@@ -709,7 +719,7 @@ module npu_ln (
             // ---------------- pass 1
             case (ps)
                 P_WAIT: if (rows_l > rows_p) ps <= P_RUN;
-                P_RUN: if (lk_en && a3_v && a3_c == n_last) ps <= P_HAND;
+                P_RUN: if (a_v[P1] && a_cs[P1] == n_last) ps <= P_HAND;
                 // Hand the row to stage 2 once it is free, then start the
                 // next row (the last x byte is written this cycle).
                 P_HAND: if (s2 == S2_IDLE && jstate == J_RUN) begin
@@ -810,4 +820,71 @@ module npu_ln (
             endcase
         end
     end
+endmodule
+
+// Two 256-entry tables in one block RAM (t1 at 0..255, t2 at 256..511): one
+// entry of each per enabled cycle, the cycle after its index. Writes come only
+// while the engine loads its tables, so port 1 shares its address with them.
+module npu_ln_pair (
+    input  wire clk,
+    input  wire we,
+    input  wire [8:0] wa,
+    input  wire [29:0] wd,
+    input  wire en,
+    input  wire [7:0] i1, i2,
+    output reg  [29:0] q1, q2
+);
+    (* ram_style = "block" *) reg [29:0] mem [0:511];
+    wire [8:0] a1 = we ? wa : {1'b0, i1};
+    always @(posedge clk) if (we || en) begin
+        if (we) mem[a1] <= wd;
+        q1 <= mem[a1];
+    end
+    always @(posedge clk) if (en) q2 <= mem[{1'b1, i2}];
+endmodule
+
+// Threshold search: q = largest i with thr[i] <= raw (thr[0] = -inf), from
+// thresholds that never decrease, 9 enabled cycles after raw is sampled.
+// Step j (bit 7 - j of q) compares with thr[{the j bits found so far, 1, 0..}]:
+// its own LUTRAM holds the 2^j entries whose lowest set bit is 7 - j.
+module npu_ln_q #(
+    parameter integer W = 30
+) (
+    input  wire clk,
+    input  wire en,
+    input  wire wr_en,
+    input  wire [7:0] wr_k,         // 1..255
+    input  wire [W-1:0] wr_val,
+    input  wire [W-1:0] raw,
+    output wire [7:0] q
+);
+    reg [W-1:0] r [0:7];
+    reg [7:0] ix [1:8];
+    wire [7:0] take;
+    genvar j;
+    generate
+    for (j = 0; j < 8; j = j + 1) begin : gen_step
+        localparam integer LOW = 1 << (7 - j);
+        localparam integer MASK = (1 << (8 - j)) - 1;
+        wire hit = wr_en && (wr_k & MASK[7:0]) == LOW[7:0];
+        if (j == 0) begin : gen_one
+            reg [W-1:0] thr;
+            always @(posedge clk) if (hit) thr <= wr_val;
+            assign take[j] = $signed(thr) <= $signed(r[j]);
+        end else begin : gen_mem
+            (* ram_style = "distributed" *) reg [W-1:0] thr [0:(1 << j) - 1];
+            always @(posedge clk) if (hit) thr[wr_k[7:8-j]] <= wr_val;
+            assign take[j] = $signed(thr[ix[j][7:8-j]]) <= $signed(r[j]);
+        end
+    end
+    endgenerate
+    integer s;
+    always @(posedge clk) if (en) begin
+        r[0] <= raw;
+        for (s = 1; s < 8; s = s + 1) r[s] <= r[s - 1];
+        ix[1] <= {take[0], 7'd0};
+        for (s = 1; s < 8; s = s + 1)
+            ix[s + 1] <= ix[s] | (take[s] ? 8'h80 >> s : 8'h00);
+    end
+    assign q = ix[8];
 endmodule

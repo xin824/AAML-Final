@@ -111,11 +111,27 @@ Verification: outputs are bit-identical to the original model on the 5 public te
   output writes disappear. The five public Golden tests passed in **71,142,652 cycles,
   889 ms** (−7.7%); Vivado 2024.1 post-route WNS **+0.118 ns**, WHS **+0.013 ns**. See
   [measurements](./PROGRESS.md#ddr-讀取診斷與-64-beat-burst2026-12-20).
+- **LayerNorm without its 64 KB tables** (`npu_ln.v`, `npu_dispatch.v`, `npu_gemm.v`,
+  `aaml_layernorm.cc`): four LayerNorm steps (the fused residual ADD, SUB, `MUL(x, t127)` and
+  the final ADD) each requantize one integer to int8: the sum of the two operands' rescaled
+  values, or for MUL their product. The result never decreases as that integer grows, so 255
+  thresholds give it exactly. Each step now has its two 256-entry int32 tables in a block RAM
+  and an 8-stage pipelined binary search over its thresholds in LUTRAM; the kernel builds
+  both in Prepare with the TFLM reference arithmetic. A LayerNorm job reads one 13 KB block
+  instead of about 213 KB of tables, and it no longer uses the GEMM's W buffers. The row
+  loader now keeps up to four 64-byte pieces in flight instead of two: on the board a read
+  takes about 80 cycles to return, and two were too few to keep up with the output.
+  The LAYERNORM descriptor changed (`DESIGN.md` §1); matrix jobs did not. Results are
+  bit-exact: on the host, every threshold is also checked against the original 64 KB tables.
+  The five public Golden tests passed in **66,079,836 cycles, 825 ms** (−7.1%). Test 0's 15
+  LayerNorm jobs take 1,142,229 cycles instead of 2,140,140. Vivado 2024.1 at 80 MHz:
+  post-route WNS **+0.021 ns**, WHS **+0.013 ns**. See
+  [measurements](./PROGRESS.md#layernorm-門檻量化2026-12-20).
 - **LayerNorm and softmax engines in the NPU** (`npu_ln.v`, `npu_softmax.v`): started by the
   same `START` instruction and 96-byte descriptor as a matrix job (`DESIGN.md` §1), using the
   NPU's existing 32-bit AXI master. Both compute exactly what the CPU kernels compute, from
   the tables those kernels build in Prepare: LayerNorm is table lookups, sums and threshold
-  comparisons (its four 64 KB tables use the GEMM's idle W buffers); softmax does its
+  comparisons (the threshold units described above); softmax does its
   multiplications in the GEMM's requantization pipeline. The CPU kernels remain as the
   fallback for other shapes and for `-DNPU_ENABLE=0`.
 - **CPU micro-architecture (TA Q&A: allowed)**: the D-cache keeps its original 32 KiB

@@ -62,16 +62,6 @@ module npu_gemm (
     output wire signed [7:0] result_data,
     output wire signed [31:0] result_acc, result_biased,
 
-    // LayerNorm table lookups (npu_ln.v), only while no tile runs: ln_mode
-    // gives the W buffers' read side to four independent 64 KB tables.
-    // Byte o of table T is stored at slot o[15], w_col {o[14:13], T, o[12:11]},
-    // w_k o[10:0], so table T owns banks 4T..4T+3 and every table answers one
-    // lookup per cycle. lk_dataT belongs to the lk_idxT of two cycles before;
-    // everything holds while lk_en is low.
-    input  wire ln_mode, lk_en,
-    input  wire [15:0] lk_idx0, lk_idx1, lk_idx2, lk_idx3,
-    output wire [7:0] lk_data0, lk_data1, lk_data2, lk_data3,
-
     // Softmax engine (npu_softmax.v), only while no tile runs: ext_mode feeds
     // the requantization pipeline with ext_a * ext_b instead of the sums, and
     // result_value = RoundingDivideByPOT(SRDHM(ext_a, ext_b), ext_shift) - 128
@@ -181,18 +171,9 @@ module npu_gemm (
     genvar r, c, l;
     reg [1:0] read_lane;
     always @(posedge clk) if (issue) read_lane <= k_index[1:0];
-    wire [15:0] lk_idx [0:3];
-    assign lk_idx[0] = lk_idx0;
-    assign lk_idx[1] = lk_idx1;
-    assign lk_idx[2] = lk_idx2;
-    assign lk_idx[3] = lk_idx3;
-    reg [1:0] w_lane [0:3];     // LayerNorm: W byte lane per bank group (= per table)
-    integer tl;
-    always @(posedge clk) if (ln_mode && lk_en)
-        for (tl = 0; tl < 4; tl = tl + 1) w_lane[tl] <= lk_idx[tl][1:0];
-    // W write. LayerNorm tables keep unrotated lanes at word {col[5:4], k/4}.
-    wire w_rot = !ln_mode && w_col[4];
-    wire [10:0] w_base = ln_mode ? {w_col[5:4], 9'b0} : {7'b0, w_col[7:4]} << kw_log;
+    // W write.
+    wire w_rot = w_col[4];
+    wire [10:0] w_base = {7'b0, w_col[7:4]} << kw_log;
     generate
     for (r = 0; r < ROWS; r = r + 1) begin : gen_x_bank
         wire [7:0] lane_data [0:3];
@@ -223,10 +204,8 @@ module npu_gemm (
     for (c = 0; c < 16; c = c + 1) begin : gen_w_bank
         wire [7:0] lane_data [0:3];
         wire [1:0] lane_hi = read_lane + 2'd2;
-        assign w_read[c] = lane_data[ln_mode ? w_lane[c / 4] : read_lane];
+        assign w_read[c] = lane_data[read_lane];
         assign w_read[c + 16] = lane_data[lane_hi];
-        wire [15:0] o = lk_idx[c / 4];
-        wire w_en = ln_mode ? lk_en : feed;
         localparam [3:0] BANK = c;
         // Spread write: byte J of the word is column w_col + J (bank group
         // BANK[3:2] = w_col[3:2]); all its columns share w_col[7:4], so one
@@ -239,7 +218,7 @@ module npu_gemm (
             reg [7:0] read_data;
             wire [1:0] off = LANE - w_k[1:0] - {w_rot, 1'b0};
             wire [10:0] at = w_k + {9'b0, off};
-            wire [11:0] w_at = ln_mode ? {o[15:13], o[10:2]} : {active_w_slot, lane_word[l]};
+            wire [11:0] w_at = {active_w_slot, lane_word[l]};
             wire hit = w_spread ? spread_hit && off == 2'd0
                                 : w_col[3:0] == BANK && {1'b0, off} < w_cnt;
             assign lane_data[l] = read_data;
@@ -247,30 +226,12 @@ module npu_gemm (
                 if (w_valid && w_ready && hit)
                     mem[{w_slot, w_base | {2'b0, at[10:2]}}] <=
                         w_spread ? w_data[8 * J +: 8] : w_data[8 * off +: 8];
-                if (w_en) read_data <= mem[w_at];
+                if (feed) read_data <= mem[w_at];
             end
         end
     end
     endgenerate
 
-    // Lookup data: lane by w_lane, bank of the table by the registered index.
-    genvar t;
-    generate
-    for (t = 0; t < 4; t = t + 1) begin : gen_lookup
-        reg [1:0] bank;
-        reg [7:0] data;
-        wire [7:0] b0 = w_read[4 * t], b1 = w_read[4 * t + 1],
-                   b2 = w_read[4 * t + 2], b3 = w_read[4 * t + 3];
-        always @(posedge clk) if (lk_en) begin
-            bank <= lk_idx[t][12:11];
-            data <= bank[1] ? (bank[0] ? b3 : b2) : (bank[0] ? b1 : b0);
-        end
-    end
-    endgenerate
-    assign lk_data0 = gen_lookup[0].data;
-    assign lk_data1 = gen_lookup[1].data;
-    assign lk_data2 = gen_lookup[2].data;
-    assign lk_data3 = gen_lookup[3].data;
 
     // Skew makes X[r,k] and W[c,k] arrive at PE(r,c) together. Rows beyond M,
     // columns beyond N and idle cycles carry 0, so a PE may keep adding.

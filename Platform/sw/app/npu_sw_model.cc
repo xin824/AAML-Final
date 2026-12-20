@@ -107,32 +107,39 @@ int threshold_index(const int32_t* thr, int32_t sum) {
 uint32_t npu_sw_layernorm(const uint32_t* v) {
   const bool fused = v[NPU_D_FLAGS] & NPU_FLAG_LN_ADD;
   const int32_t rows = (int32_t)v[NPU_D_M], n = (int32_t)v[NPU_D_N];
-  const int32_t nb = (int32_t)v[NPU_LN_D_SUB_ROWS];
   const int64_t xs = (int32_t)v[NPU_D_X_ROW_STRIDE];
   const int64_t os = (int32_t)v[NPU_LN_D_OTHER_STRIDE];
   const int64_t ys = (int32_t)v[NPU_D_Y_ROW_STRIDE];
   if (v[NPU_D_VERSION] != NPU_DESC_VERSION ||
       (v[NPU_D_FLAGS] & ~(NPU_FLAG_LAYERNORM | NPU_FLAG_LN_ADD)) || rows < 1 ||
-      rows > 125 || n < 1 || n > 512 || nb < 1 || nb > 256 || v[NPU_D_BATCH] != 0 ||
-      xs < n || ys < n || (os != 0 && os < n))
+      rows > 125 || n < 1 || n > 512 || v[NPU_D_K] != 0 || v[NPU_D_BATCH] != 0 ||
+      xs < n || ys < n || (os != 0 && os < n) || (v[NPU_LN_D_MUL_ZP] >> 16))
     return NPU_ERR_BAD_DESC;
+  for (int i = 14; i < NPU_LN_D_SQ_ADDR; ++i)
+    if (v[i]) return NPU_ERR_BAD_DESC;
   for (int i = 20; i < NPU_DESC_WORDS; ++i)
     if (v[i]) return NPU_ERR_BAD_DESC;
-  uint32_t tab[8] = {v[NPU_LN_D_ADDX_ADDR], v[NPU_LN_D_SUB_ADDR], v[NPU_LN_D_MUL_ADDR],
-                     v[NPU_LN_D_ADD_ADDR], v[NPU_LN_D_SQ_ADDR], v[NPU_LN_D_T127_ADDR],
-                     v[NPU_LN_D_T129_ADDR], v[NPU_LN_D_SMALL_ADDR]};
-  for (int i = fused ? 0 : 1; i < 8; ++i)
+  const uint32_t tab[4] = {v[NPU_LN_D_SQ_ADDR], v[NPU_LN_D_T127_ADDR], v[NPU_LN_D_T129_ADDR],
+                           v[NPU_LN_D_SMALL_ADDR]};
+  for (int i = 0; i < 4; ++i)
     if (!tab[i] || (tab[i] & 3u)) return NPU_ERR_BAD_DESC;
   const uint32_t X = v[NPU_D_X_ADDR], O = v[NPU_LN_D_OTHER_ADDR], Y = v[NPU_D_Y_ADDR];
   if (!X || !Y || (fused && !O)) return NPU_ERR_BAD_DESC;
-  const int8_t *addx = at(tab[0], 0), *subtab = at(tab[1], 0), *mul = at(tab[2], 0),
-               *addtab = at(tab[3], 0), *sqall = at(tab[4], 0), *t127 = at(tab[5], 0),
-               *t129 = at(tab[6], 0), *small = at(tab[7], 0);
-  const int32_t* thr1 = reinterpret_cast<const int32_t*>((uintptr_t)tab[7]);
-  const int32_t* thr2 = thr1 + 256;
-  const int8_t* rsqtab = small + 2048;
-  const uint8_t* rsqok = reinterpret_cast<const uint8_t*>(small) + 2304;
-  const uint8_t* idx = reinterpret_cast<const uint8_t*>(small) + 2560;
+  const int8_t *sqall = at(tab[0], 0), *t127 = at(tab[1], 0), *t129 = at(tab[2], 0),
+               *small = at(tab[3], 0);
+  const auto i32 = [&](int off) { return reinterpret_cast<const int32_t*>(small + off); };
+  const int32_t* thr1 = i32(NPU_LN_SM_THR1);
+  const int32_t* thr2 = i32(NPU_LN_SM_THR2);
+  const int8_t* rsqtab = small + NPU_LN_SM_RSQ;
+  const uint8_t* rsqok = reinterpret_cast<const uint8_t*>(small) + NPU_LN_SM_OK;
+  const uint8_t* idx = reinterpret_cast<const uint8_t*>(small) + NPU_LN_SM_IDX;
+  const int32_t zx = (int8_t)(v[NPU_LN_D_MUL_ZP] & 0xff);
+  const int32_t z7 = (int8_t)((v[NPU_LN_D_MUL_ZP] >> 8) & 0xff);
+  // QT(t1[a] + t2[b]) on the engine's 30-bit adder.
+  const auto q30 = [&](int sm1, int a, int b) {
+    const int32_t* t1 = i32(sm1);
+    return npu_ln_quant(t1 + 512, (int32_t)((uint32_t)t1[a] + (uint32_t)t1[256 + b]), 30);
+  };
   static int8_t x[512];
   for (int32_t r = 0; r < rows; ++r) {
     const int8_t* xr = at(X, r * xs);
@@ -140,7 +147,7 @@ uint32_t npu_sw_layernorm(const uint32_t* v) {
     int8_t* yr = const_cast<int8_t*>(at(Y, r * ys));
     int32_t sum = 0, sum2 = 0;
     for (int32_t c = 0; c < n; ++c) {
-      x[c] = fused ? addx[(xr[c] + 128) * 256 + orow[c] + 128] : xr[c];
+      x[c] = fused ? (int8_t)q30(NPU_LN_SM_X1, xr[c] + 128, orow[c] + 128) : xr[c];
       sum += x[c];
     }
     const int mean = threshold_index(thr1, sum);
@@ -150,9 +157,9 @@ uint32_t npu_sw_layernorm(const uint32_t* v) {
     const int8_t* t7 = t127 + (rsqtab[var] + 128) * n;
     const int8_t* t9 = t129 + mean * 256;
     for (int32_t c = 0; c < n; ++c) {
-      const int t130 = subtab[idx[c] * 256 + t9[t7[c] + 128] + 128];
-      const int t128 = mul[(t7[c] + 128) * 256 + x[c] + 128];
-      yr[c] = addtab[(t128 + 128) * 256 + t130 + 128];
+      const int t130 = q30(NPU_LN_SM_S1, idx[c], t9[t7[c] + 128] + 128);
+      const int t128 = npu_ln_quant(i32(NPU_LN_SM_MT), (x[c] - zx) * (t7[c] - z7), 18);
+      yr[c] = (int8_t)q30(NPU_LN_SM_A1, t128 + 128, t130 + 128);
     }
   }
   return 0;

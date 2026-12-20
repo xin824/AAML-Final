@@ -22,8 +22,8 @@
 //      lines that cover Y's address range, and report DONE only after that
 //      acknowledgement.
 // A LAYERNORM descriptor (flags bit 2, DESIGN.md) runs npu_ln.v in step 3
-// instead: it shares the read DMA, the write DMA and the GEMM's W buffers
-// (which hold its four 64 KB tables), so GEMM and LayerNorm never overlap.
+// instead: it shares the read DMA and the write DMA, so GEMM and LayerNorm
+// never overlap.
 // A SOFTMAX descriptor (flags bit 4) runs npu_softmax.v the same way; it uses
 // the GEMM's requantization pipeline for its multiplications.
 module npu_dispatch (
@@ -137,10 +137,10 @@ module npu_dispatch (
         tw_multi <= tw_multi_c;
     end
     // LAYERNORM job: X/other/Y rows of n bytes, strides 10..12 (other stride 0
-    // = one row for all), small tables at desc[5], big tables 13..19.
+    // = one row for all), small-table block at desc[5], MUL zero points in
+    // desc[13], row tables 17..19.
     wire ln_mode = desc[1][2];
     wire ln_fused = desc[1][3];
-    wire [31:0] ln_nb = desc[8];
     wire ln_one_other = desc[11] == 0;
     // SOFTMAX job: X/Y rows of n bytes, strides 10 and 12, tables at desc[5].
     wire sm_mode = desc[1][4];
@@ -159,11 +159,11 @@ module npu_dispatch (
     endfunction
     wire ln_static =
         desc[0] == 1 && desc[1][31:4] == 0 && desc[1][1:0] == 0 && desc[1][2] &&
-        m >= 1 && m <= 125 && n >= 1 && n <= 512 && ln_nb >= 1 && ln_nb <= 256 &&
+        m >= 1 && m <= 125 && n >= 1 && n <= 512 && desc[8] == 0 &&
         desc[9] == 0 && x_stride >= n && y_stride >= n &&
         (ln_one_other || w_stride >= n) &&
-        table_ok(desc[5]) && (!ln_fused || table_ok(desc[13])) &&
-        table_ok(desc[14]) && table_ok(desc[15]) && table_ok(desc[16]) &&
+        table_ok(desc[5]) && desc[13][31:16] == 0 &&
+        desc[14] == 0 && desc[15] == 0 && desc[16] == 0 &&
         table_ok(desc[17]) && table_ok(desc[18]) && table_ok(desc[19]) &&
         desc[20] == 0 && desc[21] == 0 && desc[22] == 0 && desc[23] == 0;
 
@@ -223,7 +223,8 @@ module npu_dispatch (
             2'd2: begin t_base = desc[4]; t_rows = m; t_rstride = y_stride;
                         t_bytes = n; t_bstride = 0; t_count = 1; end
             default: begin t_base = desc[5]; t_rows = 1; t_rstride = 0;
-                        t_bytes = 32'd2560 + n; t_bstride = 0; t_count = 1; end
+                        t_bytes = ln_fused ? 32'd13312 : 32'd10240;
+                        t_bstride = 0; t_count = 1; end
         endcase else case (chk_tensor)
             2'd0: begin t_base = desc[2]; t_rows = m; t_rstride = x_stride;
                         t_bytes = k; t_bstride = x_bstride; t_count = batches; end
@@ -245,15 +246,11 @@ module npu_dispatch (
 
     reg ln_start, ln_finished;
     wire ln_idle, ln_done, ln_error;
-    wire ln_cmd_valid, ln_rd_ready, ln_tw_valid, ln_tw_slot, ln_lk_en, ln_seg_valid;
-    wire [31:0] ln_cmd_addr, ln_tw_data, ln_seg_addr;
-    wire [15:0] ln_cmd_len, ln_idx0, ln_idx1, ln_idx2, ln_idx3;
-    wire [5:0] ln_tw_col;
-    wire [10:0] ln_tw_k;
-    wire [2:0] ln_tw_cnt;
+    wire ln_cmd_valid, ln_rd_ready, ln_seg_valid;
+    wire [31:0] ln_cmd_addr, ln_seg_addr;
+    wire [15:0] ln_cmd_len;
     wire [4:0] ln_seg_len;
     wire [127:0] ln_seg_data;
-    wire [7:0] ln_data0, ln_data1, ln_data2, ln_data3;
 
     reg sm_start;
     wire sm_idle, sm_done, sm_cmd_valid, sm_rd_ready, sm_seg_valid;
@@ -526,12 +523,11 @@ module npu_dispatch (
         .x_valid(s_fire && s_type == TAG_X), .x_slot(s_slot),
         .x_row(s_row[2:0]), .x_k(s_idx[10:0]), .x_data(rd_pack), .x_cnt(rd_cnt),
         .x_ready(x_ready),
-        .w_valid(ln_run ? ln_tw_valid : s_fire && s_type == TAG_W),
-        .w_slot(ln_run ? ln_tw_slot : s_slot),
-        .w_col(ln_run ? {2'b0, ln_tw_col} : transposed_w ? s_idx[7:0] : s_row[7:0]),
-        .w_k(ln_run ? ln_tw_k : transposed_w ? s_row[10:0] : s_idx[10:0]),
-        .w_data(ln_run ? ln_tw_data : rd_pack), .w_cnt(ln_run ? ln_tw_cnt : rd_cnt),
-        .w_spread(!ln_run && transposed_w && tw_multi),
+        .w_valid(s_fire && s_type == TAG_W), .w_slot(s_slot),
+        .w_col(transposed_w ? s_idx[7:0] : s_row[7:0]),
+        .w_k(transposed_w ? s_row[10:0] : s_idx[10:0]),
+        .w_data(rd_pack), .w_cnt(rd_cnt),
+        .w_spread(transposed_w && tw_multi),
         .w_ready(w_ready),
         .q_valid(sink_on && s_type == TAG_Q && rd_out_valid && q_word == 2 && q_good),
         .q_slot(s_slot), .q_col(q_col), .q_bias(q_bias), .q_mult(q_mult),
@@ -548,9 +544,6 @@ module npu_dispatch (
         .result_valid(result_valid), .result_ready(sm_run ? sm_rq_take : result_ready),
         .result_row(result_row), .result_col(result_col), .result_data(result_data),
         .result_acc(), .result_biased(),
-        .ln_mode(ln_run), .lk_en(ln_lk_en),
-        .lk_idx0(ln_idx0), .lk_idx1(ln_idx1), .lk_idx2(ln_idx2), .lk_idx3(ln_idx3),
-        .lk_data0(ln_data0), .lk_data1(ln_data1), .lk_data2(ln_data2), .lk_data3(ln_data3),
         .ext_mode(sm_run), .ext_valid(sm_rq_valid), .ext_ready(sm_rq_ready),
         .ext_a(sm_rq_a), .ext_b(sm_rq_b), .ext_shift(sm_rq_shift),
         .result_value(result_value)
@@ -576,20 +569,14 @@ module npu_dispatch (
         .clk(clk), .rst_n(rst_n), .start(ln_start), .abort(abort),
         .idle(ln_idle), .done(ln_done), .error(ln_error),
         .fused(ln_fused), .x_addr(desc[2]), .o_addr(desc[3]), .y_addr(desc[4]),
-        .small_addr(desc[5]), .rows(m), .n(n), .nb(ln_nb),
+        .small_addr(desc[5]), .rows(m), .n(n),
         .x_stride(x_stride), .o_stride(w_stride), .y_stride(y_stride),
-        .addx_addr(desc[13]), .subtab_addr(desc[14]), .mul_addr(desc[15]),
-        .addtab_addr(desc[16]), .sqall_addr(desc[17]), .t127_addr(desc[18]),
+        .mul_zp(desc[13][15:0]), .sqall_addr(desc[17]), .t127_addr(desc[18]),
         .t129_addr(desc[19]),
         .rd_cmd_valid(ln_cmd_valid), .rd_cmd_ready(rd_cmd_ready),
         .rd_cmd_addr(ln_cmd_addr), .rd_cmd_len(ln_cmd_len),
         .rd_valid(rd_out_valid && ln_run), .rd_ready(ln_rd_ready),
         .rd_cnt(rd_cnt), .rd_pack(rd_pack), .rd_last(rd_out_last),
-        .tw_valid(ln_tw_valid), .tw_slot(ln_tw_slot), .tw_col(ln_tw_col),
-        .tw_k(ln_tw_k), .tw_data(ln_tw_data), .tw_cnt(ln_tw_cnt), .tw_ready(w_ready),
-        .lk_en(ln_lk_en), .lk_idx0(ln_idx0), .lk_idx1(ln_idx1), .lk_idx2(ln_idx2),
-        .lk_idx3(ln_idx3), .lk_data0(ln_data0), .lk_data1(ln_data1),
-        .lk_data2(ln_data2), .lk_data3(ln_data3),
         .seg_valid(ln_seg_valid), .seg_ready(seg_ready && ln_run),
         .seg_addr(ln_seg_addr), .seg_len(ln_seg_len), .seg_data(ln_seg_data)
     );

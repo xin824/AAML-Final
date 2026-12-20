@@ -26,18 +26,22 @@ static inline uint32_t prof_now() {
 }
 #endif
 #ifdef NPU_JOB_PROF
-struct ProfShape { uint32_t m, n, k, b, count; uint64_t cycles; };
+// LayerNorm jobs all have K = 0: each op is told apart by its small-table
+// block (tag) and printed with its order of first appearance.
+struct ProfShape { uint32_t m, n, k, b, tag, count; uint64_t cycles; };
 static ProfShape g_prof[32];
 static int g_prof_n;
 static void prof_add(const NpuDesc* d, uint32_t cyc) {
   const uint32_t* v = d->w;
+  const uint32_t tag = (v[NPU_D_FLAGS] & NPU_FLAG_LAYERNORM) ? v[NPU_LN_D_SMALL_ADDR] : 0u;
   int i = 0;
   for (; i < g_prof_n; ++i)
     if (g_prof[i].m == v[NPU_D_M] && g_prof[i].n == v[NPU_D_N] &&
-        g_prof[i].k == v[NPU_D_K] && g_prof[i].b == v[NPU_D_BATCH]) break;
+        g_prof[i].k == v[NPU_D_K] && g_prof[i].b == v[NPU_D_BATCH] && g_prof[i].tag == tag)
+      break;
   if (i == g_prof_n) {
     if (g_prof_n == 32) return;
-    g_prof[i] = ProfShape{v[NPU_D_M], v[NPU_D_N], v[NPU_D_K], v[NPU_D_BATCH], 0, 0};
+    g_prof[i] = ProfShape{v[NPU_D_M], v[NPU_D_N], v[NPU_D_K], v[NPU_D_BATCH], tag, 0, 0};
     ++g_prof_n;
   }
   g_prof[i].count++;
@@ -47,12 +51,15 @@ extern "C" void npu_prof_reset(void) { g_prof_n = 0; }
 extern "C" void npu_prof_print(void) {
   uint64_t t = 0;
   printf("NPU jobs:   M    N    K  B count  cycles\n");
+  int ln = 0;
   for (int i = 0; i < g_prof_n; ++i) {
     const ProfShape& p = g_prof[i];
     t += p.cycles;
-    printf("NPUJOB %4lu %4lu %4lu %2lu %5lu %lu\n", (unsigned long)p.m,
+    printf("NPUJOB %4lu %4lu %4lu %2lu %5lu %lu", (unsigned long)p.m,
            (unsigned long)p.n, (unsigned long)p.k, (unsigned long)p.b,
            (unsigned long)p.count, (unsigned long)p.cycles);
+    if (p.tag) printf(" LN%d", ln++);
+    printf("\n");
   }
   printf("NPUJOB total %lu\n", (unsigned long)t);
 }
@@ -203,35 +210,29 @@ int npu_desc_build(NpuDesc* d, const NpuGemmParams* p, const void* w,
 
 int npu_ln_desc_build(NpuDesc* d, const NpuLnParams* p) {
   memset(d, 0, sizeof(*d));
-  const void* tables[] = {p->addx,   p->subtab,  p->mul128, p->addtab,
-                          p->sqall,  p->t127all, p->t129all, p->small};
-  uint32_t addr[8];
-  for (int i = 0; i < 8; ++i) {
+  const void* tables[] = {p->sqall, p->t127all, p->t129all, p->small};
+  uint32_t addr[4];
+  for (int i = 0; i < 4; ++i) {
     addr[i] = npu_addr(tables[i]);
-    if (i == 0 && !p->fused_add) addr[i] = 0;
-    else if (!addr[i] || (addr[i] & 3u)) return -1;
+    if (!addr[i] || (addr[i] & 3u)) return -1;
   }
-  if (p->rows < 1 || p->rows > 125 || p->n < 1 || p->n > 512 || p->sub_rows < 1 ||
-      p->sub_rows > 256 || p->x_stride < p->n || p->y_stride < p->n ||
-      (p->other_stride != 0 && p->other_stride < p->n) || ((uintptr_t)d & 3u))
+  if (p->rows < 1 || p->rows > 125 || p->n < 1 || p->n > 512 || p->x_stride < p->n ||
+      p->y_stride < p->n || (p->other_stride != 0 && p->other_stride < p->n) ||
+      p->zx < -128 || p->zx > 127 || p->z7 < -128 || p->z7 > 127 || ((uintptr_t)d & 3u))
     return -1;
   uint32_t* v = d->w;
   v[NPU_D_VERSION] = NPU_DESC_VERSION;
   v[NPU_D_FLAGS] = NPU_FLAG_LAYERNORM | (p->fused_add ? NPU_FLAG_LN_ADD : 0u);
-  v[NPU_LN_D_SMALL_ADDR] = addr[7];
+  v[NPU_LN_D_SMALL_ADDR] = addr[3];
   v[NPU_D_M] = (uint32_t)p->rows;
   v[NPU_D_N] = (uint32_t)p->n;
-  v[NPU_LN_D_SUB_ROWS] = (uint32_t)p->sub_rows;
   v[NPU_D_X_ROW_STRIDE] = (uint32_t)p->x_stride;
   v[NPU_LN_D_OTHER_STRIDE] = p->fused_add ? (uint32_t)p->other_stride : 0u;
   v[NPU_D_Y_ROW_STRIDE] = (uint32_t)p->y_stride;
-  v[NPU_LN_D_ADDX_ADDR] = addr[0];
-  v[NPU_LN_D_SUB_ADDR] = addr[1];
-  v[NPU_LN_D_MUL_ADDR] = addr[2];
-  v[NPU_LN_D_ADD_ADDR] = addr[3];
-  v[NPU_LN_D_SQ_ADDR] = addr[4];
-  v[NPU_LN_D_T127_ADDR] = addr[5];
-  v[NPU_LN_D_T129_ADDR] = addr[6];
+  v[NPU_LN_D_MUL_ZP] = (uint32_t)(uint8_t)p->zx | ((uint32_t)(uint8_t)p->z7 << 8);
+  v[NPU_LN_D_SQ_ADDR] = addr[0];
+  v[NPU_LN_D_T127_ADDR] = addr[1];
+  v[NPU_LN_D_T129_ADDR] = addr[2];
   return 0;
 }
 

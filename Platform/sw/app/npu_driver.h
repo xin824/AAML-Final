@@ -84,12 +84,8 @@ enum {
 enum {
   NPU_LN_D_OTHER_ADDR = NPU_D_W_ADDR,         // residual ADD operand (or X)
   NPU_LN_D_SMALL_ADDR = NPU_D_Q_ADDR,         // small-table block, see below
-  NPU_LN_D_SUB_ROWS = NPU_D_K,                // rows of the SUB table
   NPU_LN_D_OTHER_STRIDE = NPU_D_W_ROW_STRIDE, // 0: one row for all rows
-  NPU_LN_D_ADDX_ADDR = 13,
-  NPU_LN_D_SUB_ADDR = 14,
-  NPU_LN_D_MUL_ADDR = 15,
-  NPU_LN_D_ADD_ADDR = 16,
+  NPU_LN_D_MUL_ZP = 13,                       // bits 7:0 zx, 15:8 z7 (int8)
   NPU_LN_D_SQ_ADDR = 17,
   NPU_LN_D_T127_ADDR = 18,
   NPU_LN_D_T129_ADDR = 19,
@@ -119,32 +115,62 @@ typedef struct {
 } NpuGemmParams;
 
 // LayerNorm (custom op AAML_LAYERNORM): the NPU evaluates each row with the
-// tables the kernel builds in Prepare (aaml_layernorm.cc, index v + 128 for an
-// int8 v), so the output equals the CPU kernel's bit by bit.
-//   x    = fused_add ? addx[X + 128][other + 128] : X
+// tables and thresholds the kernel builds in Prepare (aaml_layernorm.cc,
+// index v + 128 for an int8 v), so the output equals the CPU kernel's bit by
+// bit.
+//   x    = fused_add ? QX(x1[X + 128] + x2[other + 128]) : X
 //   mean = i - 128 for the largest i with thr1[i] <= sum(x)
 //   var  = the same with thr2 and sum(sqall[mean + 128][x + 128])
 //   r    = rsqtab[var + 128]   (error if rsqok[var + 128] == 0)
-//   y[c] = addtab[MUL(x, t7) + 128][subtab[idx[c]][t9 + 128] + 128] with
-//          t7 = t127all[r + 128][c], t9 = t129all[mean + 128][t7 + 128],
-//          MUL(x, t7) = mul128[t7 + 128][x + 128]
+//   t7   = t127all[r + 128][c],  t9 = t129all[mean + 128][t7 + 128]
+//   t130 = QS(s1[idx[c]] + s2[t9 + 128]),  t128 = QM((x - zx) * (t7 - z7))
+//   y[c] = QA(a1[t128 + 128] + a2[t130 + 128])
+// QT(v) = npu_ln_quant(thrT, v, w): i - 128 for the largest i in 1..255 with
+// thrT[i] <= v (-128 if none), computed in w-bit two's complement (w = 30,
+// and 18 for QM): sums wrap to w bits and thresholds are sign-extended from
+// their low w bits. The kernel keeps every value in range, so nothing wraps.
 typedef struct {
   int32_t rows, n;                           // rows 1..125, n 1..512
-  int32_t sub_rows;                          // subtab rows, 1..256
   int32_t x_stride, other_stride, y_stride;  // other_stride 0: one row
   int fused_add;
-  const int8_t* addx;    // [256][256] (fused_add only)
-  const int8_t* subtab;  // [sub_rows][256]
-  const int8_t* mul128;  // [256][256]
-  const int8_t* addtab;  // [256][256]
+  int32_t zx, z7;        // MUL(x, t127) zero points, int8 range
   const int8_t* sqall;   // [256][256]
   const int8_t* t127all; // [256][n]
   const int8_t* t129all; // [256][256]
-  const void* small;     // NPU_LN_SMALL_BYTES(n): int32 thr1[256], int32
-                         // thr2[256], int8 rsqtab[256], uint8 rsqok[256],
-                         // uint8 idx[n] (SUB table row of column c)
+  const void* small;     // NPU_LN_SMALL_BYTES, offsets NPU_LN_SM_*
 } NpuLnParams;
-#define NPU_LN_SMALL_BYTES(n) (2560 + (n))
+// Small-table block: int32 tables of 256 entries (entry 0 of a threshold
+// table is unused), except rsqtab (int8), rsqok (uint8) and idx (uint8 per
+// column c < n: the s1 entry of the column). The X tables are read only by a
+// fused_add job.
+enum {
+  NPU_LN_SM_THR1 = 0,
+  NPU_LN_SM_THR2 = 1024,
+  NPU_LN_SM_RSQ = 2048,
+  NPU_LN_SM_OK = 2304,
+  NPU_LN_SM_IDX = 2560,
+  NPU_LN_SM_S1 = 3072,
+  NPU_LN_SM_S2 = 4096,
+  NPU_LN_SM_ST = 5120,
+  NPU_LN_SM_MT = 6144,
+  NPU_LN_SM_A1 = 7168,
+  NPU_LN_SM_A2 = 8192,
+  NPU_LN_SM_AT = 9216,
+  NPU_LN_SM_X1 = 10240,
+  NPU_LN_SM_X2 = 11264,
+  NPU_LN_SM_XT = 12288,
+  NPU_LN_SMALL_BYTES = 13312,
+};
+
+// QT of the LayerNorm job (see above).
+static inline int32_t npu_ln_quant(const int32_t* thr, int32_t v, int w) {
+  const int sh = 32 - w;
+  const int32_t x = (int32_t)((uint32_t)v << sh) >> sh;
+  int i = 0;
+  for (int step = 128; step > 0; step >>= 1)
+    if ((int32_t)((uint32_t)thr[i + step] << sh) >> sh <= x) i += step;
+  return i - 128;
+}
 
 // Softmax over each row of n int8 values with the arithmetic of TFLM's int8
 // reference softmax; exp() comes from the tables the kernel builds in Prepare
