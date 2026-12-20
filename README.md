@@ -127,6 +127,14 @@ Verification: outputs are bit-identical to the original model on the 5 public te
   LayerNorm jobs take 1,142,229 cycles instead of 2,140,140. Vivado 2024.1 at 80 MHz:
   post-route WNS **+0.021 ns**, WHS **+0.013 ns**. See
   [measurements](./PROGRESS.md#layernorm-門檻量化2026-12-20).
+- **One-row LayerNorms on the NPU** (`aaml_layernorm.cc`, firmware only): after the CLS-only
+  rewrite, the last layer's two LayerNorms have one row each. They ran on the CPU because
+  LayerNorm jobs of fewer than 3 rows did (`AAML_LN_NPU_MIN_ROWS`), a limit set when every
+  job first loaded about 213 KB of tables. A job now reads one 13 KB block, so the limit is
+  1 row. On the board the two jobs take 7,826 and 6,818 cycles, and test 0 drops from
+  13,086,301 to 12,954,011 cycles. With the same bitstream as above, the five public Golden
+  tests passed in **65,394,713 cycles, 817 ms** (−1.0%). See
+  [measurements](./PROGRESS.md#1-列-layernorm-改用-npu2026-12-20).
 - **LayerNorm and softmax engines in the NPU** (`npu_ln.v`, `npu_softmax.v`): started by the
   same `START` instruction and 96-byte descriptor as a matrix job (`DESIGN.md` §1), using the
   NPU's existing 32-bit AXI master. Both compute exactly what the CPU kernels compute, from

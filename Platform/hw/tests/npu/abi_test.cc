@@ -1123,6 +1123,19 @@ int main(int argc, char** argv) {
     l = LnLayout{};
     l.rows = 125;
     RunLn(sim, l, "ln fused, 125 x 512 (BERT layer size)", 20);
+    // One- and two-row jobs (the CLS-only tail runs one-row LayerNorms).
+    l = LnLayout{};
+    l.rows = 1;
+    RunLn(sim, l, "ln fused, one row", 60);
+    l = LnLayout{};
+    l.rows = 1; l.o_stride = 0;
+    RunLn(sim, l, "ln fused, one row, one other row", 61);
+    l = LnLayout{};
+    l.fused = false; l.rows = 1;
+    RunLn(sim, l, "ln without residual ADD, one row", 62);
+    l = LnLayout{};
+    l.rows = 2;
+    RunLn(sim, l, "ln fused, two rows", 63);
     sim.slow_writes = true;  // the output pipeline stalls on every segment
     RunLn(sim, LnLayout{}, "ln with a slow write channel", 28);
     l = LnLayout{};

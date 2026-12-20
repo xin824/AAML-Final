@@ -444,3 +444,19 @@ test 0 逐 job（`-DNPU_JOB_PROF`，同一種工作的 cycles 加總）：
   - 上板 A、B 兩版都是 5/5 PASS。
 - 資源（B，和 V3 比）：LUT 69.9%（+1,092，其中 LUTRAM +804）、slice 94.4%、BRAM 75.2%（+3 RAMB36）、DSP 233（+1）。
 - WNS 從 +0.118 降到 +0.021 ns，仍非負，但餘量變小。
+
+### 1 列 LayerNorm 改用 NPU（2026-12-20）
+
+以 `370058d`（B 版，825 ms）為基準。只改韌體，bitstream 沿用 B 版。
+
+**原因。** CLS-only 改寫後，最後一層的 2 個 LayerNorm 只有 1 列。`AAML_LN_NPU_MIN_ROWS = 3` 讓少於 3 列的工作留在 CPU，這是以前每個工作都要先載入約 213 KB 查表時定的。門檻量化後每個工作只讀一塊 13 KB 的參數區，所以門檻改成 1 列。
+
+| 版本 | 5 筆推論總 cycles | UART 時間 | test 0 cycles | 這 2 個 LayerNorm |
+| --- | ---: | ---: | ---: | --- |
+| B `370058d` | 66,079,836 | 825 ms | 13,086,301 | 在 CPU 上執行 |
+| **本版** | **65,394,713** | **817 ms（−1.0%）** | **12,954,011（−132,290）** | NPU 工作 7,826 + 6,818 cycles |
+
+- 驗證：
+  - host_sim 用原始模型跑 5 筆 public 和 30 筆隨機輸入，BIT-EXACT（70 個值 0 個不同），每次推論的 NPU 工作從 65 個增為 67 個。
+  - `make -C Platform/hw/tests/npu test` 103 項 PASS，新增 4 項 1 列、2 列的 LayerNorm 測試（含 other 只有一列、不含殘差 ADD）。
+  - 上板 5/5 PASS。

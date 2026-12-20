@@ -83,12 +83,14 @@
 // AAML_LN_NPU (needs AAML_LN_LUT >= 3): evaluate the op on the NPU
 // (Platform/hw/srcs/npu_ln.v) with the same tables when the shape fits;
 // otherwise LnEvalLut below.  Jobs of fewer than AAML_LN_NPU_MIN_ROWS rows
-// stay on the CPU (loading the tables costs about 75k cycles per job).
+// stay on the CPU.  A job loads only its 13 KB block of tables and thresholds
+// (about 4k cycles), so even the one-row LayerNorms of the CLS-only tail are
+// faster on the NPU than on the CPU.
 #ifndef AAML_LN_NPU
 #define AAML_LN_NPU 1
 #endif
 #ifndef AAML_LN_NPU_MIN_ROWS
-#define AAML_LN_NPU_MIN_ROWS 3
+#define AAML_LN_NPU_MIN_ROWS 1
 #endif
 #define AAML_LN_USE_NPU (AAML_LN_NPU && AAML_LN_LUT >= 3)
 
