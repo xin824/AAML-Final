@@ -76,8 +76,8 @@ module NPU (
     input              coh_ack_i,
     input              coh_err_i
 );
-    // Existing 32-bit AXI interface: aligned 4-byte beats in INCR bursts of
-    // at most 16 beats that never cross 4 KiB; partial words use WSTRB.
+    // Existing 32-bit AXI interface: aligned 4-byte INCR bursts that never
+    // cross 4 KiB (reads <= 64 beats, writes <= 5); partial words use WSTRB.
     assign M_AXI_AWSIZE  = 3'b010;
     assign M_AXI_AWBURST = 2'b01;
     assign M_AXI_AWLOCK  = 1'b0;

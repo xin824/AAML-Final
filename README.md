@@ -3,6 +3,18 @@
 ## Additional Comment
 Please specify any additional comment you want the TAs to know when grading your project.
 
+### 最終結果摘要
+- 評分照原本的 `make prog && make run`，選單按 `t`，不需要額外參數。時脈 **80 MHz**
+  （`Platform/sw/app/platform_config.h` 的 `PLATFORM_CLOCK_HZ`）。
+- 上板（Arty A7-100T，2026-12-22）：5 筆 public Golden test **5/5 PASS**，總計
+  **61,479,503 cycles、768 ms**。模板純軟體為 263,170,316,212 cycles（65 MHz 下 4,048,774 ms），
+  快約 5,270 倍。
+- 時序（Vivado 2024.1，從乾淨 clone 以 `make prog` 建置，post-route）：WNS **+0.152 ns**、
+  WHS **+0.010 ns**，0 條違規。
+- 資源：LUT 72.2%、slice 96.1%、BRAM 75.2%、DSP 97.1%。
+- FC、BATCH_MATMUL、LayerNorm 和 SOFTMAX 都在 NPU 上執行；輸出與原始模型逐 bit 相同
+  （驗證方式見下方）。
+
 ### 自訂模型架構
 我們使用**自訂（改寫過的）模型**：`Platform/sw/models/bert_medium_int8_opt.tflite`，
 在 `Platform/sw/project.mk` 中選用（以 `git add -f` commit）。
